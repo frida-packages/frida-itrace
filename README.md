@@ -267,6 +267,10 @@ it to step over a record of a block it has not been told about yet, which
 happens to the records written while the block's compile event waits for
 room.
 
+What a syscall returns is written right after it: x0, x1 and NZCV on arm64,
+and rax and rdx on x86_64, whose flags are never written, since the CPU context
+has no slot for them.
+
 Sample and patch records are written as the instruction is about to
 execute, so they come before the record of the block it belongs to.
 

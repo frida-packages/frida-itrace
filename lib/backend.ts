@@ -233,6 +233,9 @@ static void put_samples (GumStalkerIterator * iterator, ITraceSession * session,
 static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
 static gsize read_sample_data (GumAddress address, gsize size, ITraceSampleRead read, guint8 * data, ITraceSampleStatus * status);
 static void free_probe (ITraceProbe * probe);
+static gboolean is_syscall (const cs_insn * insn);
+static void add_syscall_results (cs_regs regs, uint8_t * num_regs);
+static gboolean contains_register (const cs_regs regs, uint8_t num_regs, guint16 reg);
 static void remember_block (ITraceSession * session, GumAddress start, GumAddress end);
 static gboolean ends_block (csh capstone, const cs_insn * insn);
 static ITraceTerminator classify_terminator (csh capstone, const cs_insn * insn);
@@ -530,6 +533,7 @@ transform (GumStalkerIterator * iterator,
     ITraceInstructionFate fate = put_patches (iterator, session, probes, insn->address - block_address, &log_buf_offset, writes);
     put_samples (iterator, session, probes);
 
+    gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && is_syscall (insn);
     gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
         fate == ITRACE_INSTRUCTION_REDIRECTED;
 
@@ -538,6 +542,8 @@ transform (GumStalkerIterator * iterator,
     cs_regs_access (capstone, insn, regs_read, &num_regs_read, regs_written, &num_regs_written);
     for (uint8_t i = 0; i != num_regs_written; i++)
       regs_written[i] = register_to_full_size_register (regs_written[i]);
+    if (is_kept_syscall)
+      add_syscall_results (regs_written, &num_regs_written);
 
 #if defined (HAVE_I386)
     x86_reg session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
@@ -637,6 +643,12 @@ transform (GumStalkerIterator * iterator,
 
     if (is_last_in_block)
       continue;
+
+#if defined (HAVE_I386)
+    session_gum = gum_x86_reg_from_capstone (gum_stalker_iterator_get_user_data_reg (iterator));
+#else
+    session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
+#endif
 
     guint block_offset = (insn->address + insn->size) - block_address;
 
@@ -1147,6 +1159,47 @@ static void
 free_probe (ITraceProbe * probe)
 {
   g_free (probe);
+}
+
+static gboolean
+is_syscall (const cs_insn * insn)
+{
+#if defined (HAVE_I386)
+  return insn->id == X86_INS_SYSCALL;
+#else
+  return insn->id == ARM64_INS_SVC;
+#endif
+}
+
+static void
+add_syscall_results (cs_regs regs,
+                     uint8_t * num_regs)
+{
+#if defined (HAVE_I386)
+  const guint16 results[] = { X86_REG_RAX, X86_REG_RDX };
+#else
+  const guint16 results[] = { ARM64_REG_X0, ARM64_REG_X1, ARM64_REG_NZCV };
+#endif
+
+  for (guint i = 0; i != G_N_ELEMENTS (results); i++)
+  {
+    if (!contains_register (regs, *num_regs, results[i]))
+      regs[(*num_regs)++] = results[i];
+  }
+}
+
+static gboolean
+contains_register (const cs_regs regs,
+                   uint8_t num_regs,
+                   guint16 reg)
+{
+  for (uint8_t i = 0; i != num_regs; i++)
+  {
+    if (regs[i] == reg)
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static void
