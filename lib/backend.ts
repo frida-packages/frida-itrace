@@ -41,6 +41,7 @@ export const code = `#line 2 "backend.ts"
 
 typedef enum _ITraceState ITraceState;
 typedef enum _ITraceTerminator ITraceTerminator;
+typedef struct _ITraceRegion ITraceRegion;
 typedef struct _ITraceSession ITraceSession;
 typedef struct _ITraceBuffer ITraceBuffer;
 typedef struct _ITraceBlockWrite ITraceBlockWrite;
@@ -70,6 +71,12 @@ struct _ITraceBuffer
   guint8 data[];
 };
 
+struct _ITraceRegion
+{
+  ITraceBuffer * buffer;
+  gsize size;
+};
+
 struct _ITraceBlockWrite
 {
   guint32 block_offset;
@@ -90,12 +97,11 @@ struct _ITraceSession
   guint64 saved_base;
   GArray * event_buf;
   GArray * pending_compile_events;
+  GumAddress end_address;
 };
 
-extern ITraceSession session;
-extern void * end_address;
-
-extern void on_end (void);
+extern void on_end (ITraceSession * session);
+extern int munmap (void * address, gsize size);
 
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
@@ -115,31 +121,59 @@ static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize
 
 #endif
 
-static guint8 * begin_event (guint32 type, gsize payload_size);
-static void emit_event (guint32 type, const guint8 * payload, gsize payload_size);
+static guint8 * begin_event (ITraceSession * session, guint32 type, gsize payload_size);
+static void emit_event (ITraceSession * session, guint32 type, const guint8 * payload, gsize payload_size);
 static void write_reg_spec (guint8 ** p, const gchar * name, guint8 reg_size);
 static void format_reg_name (gchar * name, gchar prefix, guint index);
-static void write_compile_event (void);
-static void write_event (void);
-static void flush_pending_compile_events (void);
+static void write_compile_event (ITraceSession * session);
+static void write_event (ITraceSession * session);
+static void flush_pending_compile_events (ITraceSession * session);
 static gboolean itrace_buffer_write (ITraceBuffer * buffer, const guint8 * data, gsize size);
 
-static void panic (const char * format, ...);
+static void panic (ITraceSession * session, const char * format, ...);
 
-void
-init (void)
+ITraceRegion *
+itrace_region_new (ITraceBuffer * buffer,
+                   gsize size)
 {
-  session.modules = gum_module_map_new ();
-  session.event_buf = g_array_new (FALSE, FALSE, 1);
-  session.pending_compile_events = g_array_new (FALSE, FALSE, 1);
+  ITraceRegion * region = g_new0 (ITraceRegion, 1);
+
+  region->buffer = buffer;
+  region->size = size;
+
+  return region;
 }
 
 void
-finalize (void)
+itrace_region_free (ITraceRegion * region)
 {
-  g_array_free (session.pending_compile_events, TRUE);
-  g_array_free (session.event_buf, TRUE);
-  g_object_unref (session.modules);
+  munmap (region->buffer, region->size);
+  g_free (region);
+}
+
+ITraceSession *
+itrace_session_new (ITraceRegion * region,
+                    GumAddress end_address)
+{
+  ITraceSession * session = g_new0 (ITraceSession, 1);
+
+  session->state = ITRACE_STATE_CREATED;
+  session->buffer = region->buffer;
+  session->modules = gum_module_map_new ();
+  session->event_buf = g_array_new (FALSE, FALSE, 1);
+  session->pending_compile_events = g_array_new (FALSE, FALSE, 1);
+  session->end_address = end_address;
+
+  return session;
+}
+
+void
+itrace_session_free (ITraceSession * session)
+{
+  g_array_free (session->pending_compile_events, TRUE);
+  g_array_free (session->event_buf, TRUE);
+  g_object_unref (session->modules);
+  g_free (session);
 }
 
 void
@@ -147,6 +181,7 @@ transform (GumStalkerIterator * iterator,
            GumStalkerOutput * output,
            gpointer user_data)
 {
+  ITraceSession * session = user_data;
 #if defined (HAVE_I386)
   GumX86Writer * cw = output->writer.x86;
 #else
@@ -175,15 +210,15 @@ transform (GumStalkerIterator * iterator,
     if (is_first_in_block)
       block_address = insn->address;
 
-    if (session.state == ITRACE_STATE_CREATED)
+    if (session->state == ITRACE_STATE_CREATED)
     {
-      session.state = ITRACE_STATE_STARTING;
-      gum_stalker_iterator_put_callout (iterator, on_first_block_hit, NULL, NULL);
+      session->state = ITRACE_STATE_STARTING;
+      gum_stalker_iterator_put_callout (iterator, on_first_block_hit, session, NULL);
     }
 
-    if (end_address != NULL && GUM_ADDRESS (end_address) == insn->address)
+    if (session->end_address == insn->address)
     {
-      gum_stalker_iterator_put_callout (iterator, on_end_instruction_hit, NULL, NULL);
+      gum_stalker_iterator_put_callout (iterator, on_end_instruction_hit, session, NULL);
     }
 
     cs_regs regs_read, regs_written;
@@ -220,13 +255,13 @@ transform (GumStalkerIterator * iterator,
       gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum,
           G_STRUCT_OFFSET (ITraceSession, pending_size), GUM_X86_RAX);
 
-      if (session.write_impl == 0)
+      if (session->write_impl == 0)
       {
         gconstpointer after_write_impl = cw->code + 1;
 
         gum_x86_writer_put_jmp_near_label (cw, after_write_impl);
 
-        session.write_impl = cw->pc;
+        session->write_impl = cw->pc;
         emit_buffer_write_impl (cw);
 
         gum_x86_writer_put_label (cw, after_write_impl);
@@ -234,7 +269,7 @@ transform (GumStalkerIterator * iterator,
 
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP,
           GUM_X86_RSP, -RED_ZONE_SIZE);
-      gum_x86_writer_put_call_address (cw, session.write_impl);
+      gum_x86_writer_put_call_address (cw, session->write_impl);
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP,
           GUM_X86_RSP, RED_ZONE_SIZE);
 
@@ -277,20 +312,20 @@ transform (GumStalkerIterator * iterator,
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X27, log_buf_offset);
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X27, session_reg, G_STRUCT_OFFSET (ITraceSession, pending_size));
 
-      if (session.write_impl == 0 ||
-          !gum_arm64_writer_can_branch_directly_between (cw, cw->pc, session.write_impl))
+      if (session->write_impl == 0 ||
+          !gum_arm64_writer_can_branch_directly_between (cw, cw->pc, session->write_impl))
       {
         gconstpointer after_write_impl = cw->code + 1;
 
         gum_arm64_writer_put_b_label (cw, after_write_impl);
 
-        session.write_impl = cw->pc;
+        session->write_impl = cw->pc;
         emit_buffer_write_impl (cw);
 
         gum_arm64_writer_put_label (cw, after_write_impl);
       }
 
-      gum_arm64_writer_put_bl_imm (cw, session.write_impl);
+      gum_arm64_writer_put_bl_imm (cw, session->write_impl);
 
       gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X27, ARM64_REG_LR,
           session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs), GUM_INDEX_SIGNED_OFFSET);
@@ -405,7 +440,7 @@ transform (GumStalkerIterator * iterator,
       }
       else
       {
-        panic ("Unhandled register: %s", cs_reg_name (capstone, reg));
+        panic (session, "Unhandled register: %s", cs_reg_name (capstone, reg));
         while (TRUE)
           ;
       }
@@ -440,7 +475,7 @@ transform (GumStalkerIterator * iterator,
 #endif
   GumAddress compiled_address = cw->pc - compiled_code_size;
 
-  GumModule * m = gum_module_map_find (session.modules, block_address);
+  GumModule * m = gum_module_map_find (session->modules, block_address);
 
   const gchar * module_path = NULL;
   GumAddress module_base = 0;
@@ -482,7 +517,7 @@ transform (GumStalkerIterator * iterator,
       module_path_size +
       block_size;
 
-  guint8 * p = begin_event (ITRACE_EVENT_COMPILE, payload_size);
+  guint8 * p = begin_event (session, ITRACE_EVENT_COMPILE, payload_size);
 
   memcpy (p, &block_address, 8); p += 8;
   memcpy (p, &block_size, 4); p += 4;
@@ -508,7 +543,7 @@ transform (GumStalkerIterator * iterator,
 
   memcpy (p, (const guint8 *) (gsize) block_address, block_size);
 
-  write_compile_event ();
+  write_compile_event (session);
 
   g_array_free (writes, TRUE);
   g_free (name_buf);
@@ -518,9 +553,11 @@ static void
 on_first_block_hit (GumCpuContext * cpu_context,
                     gpointer user_data)
 {
-  if (session.state != ITRACE_STATE_STARTING)
+  ITraceSession * session = user_data;
+
+  if (session->state != ITRACE_STATE_STARTING)
     return;
-  session.state = ITRACE_STATE_STARTED;
+  session->state = ITRACE_STATE_STARTED;
 
 #if defined (HAVE_I386)
   guint32 num_regs = 17;
@@ -538,7 +575,7 @@ on_first_block_hit (GumCpuContext * cpu_context,
 
   gsize payload_size = 4 + 4 + (num_regs * 8) + context_size;
 
-  guint8 * p = begin_event (ITRACE_EVENT_START, payload_size);
+  guint8 * p = begin_event (session, ITRACE_EVENT_START, payload_size);
 
   memcpy (p, &num_regs, 4); p += 4;
   memcpy (p, &context_size, 4); p += 4;
@@ -586,20 +623,22 @@ on_first_block_hit (GumCpuContext * cpu_context,
 
   memcpy (p, cpu_context, context_size);
 
-  write_event ();
+  write_event (session);
 }
 
 static void
 on_end_instruction_hit (GumCpuContext * cpu_context,
                         gpointer user_data)
 {
-  if (session.state != ITRACE_STATE_STARTED)
+  ITraceSession * session = user_data;
+
+  if (session->state != ITRACE_STATE_STARTED)
     return;
-  session.state = ITRACE_STATE_ENDED;
+  session->state = ITRACE_STATE_ENDED;
 
-  emit_event (ITRACE_EVENT_END, NULL, 0);
+  emit_event (session, ITRACE_EVENT_END, NULL, 0);
 
-  on_end ();
+  on_end (session);
 }
 
 static gboolean
@@ -636,7 +675,8 @@ classify_terminator (csh capstone,
 }
 
 static void
-panic (const char * format,
+panic (ITraceSession * session,
+       const char * format,
        ...)
 {
   va_list args;
@@ -644,7 +684,7 @@ panic (const char * format,
   gchar * message = g_strdup_vprintf (format, args);
   va_end (args);
 
-  emit_event (ITRACE_EVENT_PANIC, (const guint8 *) message, strlen (message));
+  emit_event (session, ITRACE_EVENT_PANIC, (const guint8 *) message, strlen (message));
 
   g_free (message);
 }
@@ -991,10 +1031,11 @@ emit_log_buf_store (GumArm64Writer * cw,
 #endif
 
 static guint8 *
-begin_event (guint32 type,
+begin_event (ITraceSession * session,
+             guint32 type,
              gsize payload_size)
 {
-  GArray * event = session.event_buf;
+  GArray * event = session->event_buf;
   g_array_set_size (event, ITRACE_EVENT_SIZE (payload_size));
 
   guint8 * p = (guint8 *) event->data;
@@ -1007,14 +1048,15 @@ begin_event (guint32 type,
 }
 
 static void
-emit_event (guint32 type,
+emit_event (ITraceSession * session,
+            guint32 type,
             const guint8 * payload,
             gsize payload_size)
 {
-  guint8 * p = begin_event (type, payload_size);
+  guint8 * p = begin_event (session, type, payload_size);
   memcpy (p, payload, payload_size);
 
-  write_event ();
+  write_event (session);
 }
 
 static void
@@ -1051,31 +1093,32 @@ format_reg_name (gchar * name,
 }
 
 static void
-write_compile_event (void)
+write_compile_event (ITraceSession * session)
 {
-  GArray * event = session.event_buf;
+  GArray * event = session->event_buf;
 
-  flush_pending_compile_events ();
+  flush_pending_compile_events (session);
 
-  if (session.pending_compile_events->len != 0 || !itrace_buffer_write (session.buffer, (const guint8 *) event->data, event->len))
-    g_array_append_vals (session.pending_compile_events, event->data, event->len);
+  if (session->pending_compile_events->len != 0 ||
+      !itrace_buffer_write (session->buffer, (const guint8 *) event->data, event->len))
+    g_array_append_vals (session->pending_compile_events, event->data, event->len);
 }
 
 static void
-write_event (void)
+write_event (ITraceSession * session)
 {
-  GArray * event = session.event_buf;
+  GArray * event = session->event_buf;
 
-  flush_pending_compile_events ();
+  flush_pending_compile_events (session);
 
-  if (!itrace_buffer_write (session.buffer, (const guint8 *) event->data, event->len))
-    session.buffer->lost += 1;
+  if (!itrace_buffer_write (session->buffer, (const guint8 *) event->data, event->len))
+    session->buffer->lost += 1;
 }
 
 static void
-flush_pending_compile_events (void)
+flush_pending_compile_events (ITraceSession * session)
 {
-  GArray * pending = session.pending_compile_events;
+  GArray * pending = session->pending_compile_events;
   guint num_bytes_written = 0;
 
   while (num_bytes_written != pending->len)
@@ -1084,7 +1127,7 @@ flush_pending_compile_events (void)
     guint32 payload_size;
     memcpy (&payload_size, event + 12, 4);
     gsize event_size = ITRACE_EVENT_SIZE (payload_size);
-    if (!itrace_buffer_write (session.buffer, event, event_size))
+    if (!itrace_buffer_write (session->buffer, event, event_size))
       break;
     num_bytes_written += event_size;
   }

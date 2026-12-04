@@ -32,7 +32,21 @@ setInterval(() => {
 }, 10);
 ```
 
+## Lifetime
+
+A session lives until it has been garbage-collected and the thread it followed
+has left the code Stalker compiled for it, which happens some time after
+`close()` when following another thread. Until then `Stalker.follow()` holds
+the session's native state, so a thread still running instrumented code never
+sees it freed.
+
+A buffer created with `TraceBuffer.create()` likewise lives until its
+`TraceBuffer` and every session writing to it are gone.
+
 ## Compatibility
+
+Version 8 needs Frida 17.31.0 or later, whose `Stalker.follow()` holds its
+`data` until the followed thread has left the code compiled for it.
 
 Version 7 and later use Stalker's user data register, so they require a Frida
 build that provides `getUserDataReg()` on Stalker iterators. Tracers built

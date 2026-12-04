@@ -8,13 +8,24 @@ const POINTER_SIZE = Process.pointerSize;
 const BUFFER_OFFSET_LOST = 2 * POINTER_SIZE;
 const BUFFER_OFFSET_CAPACITY = 3 * POINTER_SIZE;
 
+const PROT_READ = 1;
+const PROT_WRITE = 2;
+const MAP_PRIVATE = 2;
+const MAP_FAILED = ptr("0xffffffffffffffff");
+
 const KERN_SUCCESS = 0;
 const VM_FLAGS_ANYWHERE = 1;
 const VM_INHERIT_NONE = 2;
 
 const _bufferRead = makeBufferReadImpl();
 
+const getBackend = memoize(_getBackend);
+const getBackendApi = memoize(_getBackendApi);
+const getPosixApi = memoize(_getPosixApi);
 const getDarwinApi = memoize(_getDarwinApi);
+
+const regions = new WeakMap<TraceBuffer, NativePointer>();
+const endHandlers = new Map<string, () => void>();
 
 export type TraceStrategy = TraceThreadStrategy | TraceRangeStrategy;
 
@@ -32,25 +43,15 @@ export interface TraceRangeStrategy {
 export class TraceSession {
     events = new EventEmitter() as TypedEmitter<TraceSessionEvents>;
 
-    #cm: CModule;
-    #nativeSession: NativePointer;
+    #handle: SessionHandle;
     #threadId: number | undefined;
     #listener: InvocationListener | undefined;
 
     constructor(public strategy: TraceStrategy, public buffer: TraceBuffer) {
-        this.#nativeSession = Memory.alloc(16408);
-        this.#nativeSession.add(POINTER_SIZE).writePointer(buffer.regionBase);
+        const api = getBackendApi();
 
-        const endBuf = Memory.alloc(POINTER_SIZE);
-        if (strategy.type === "range") {
-            endBuf.writePointer(strategy.end);
-        }
-
-        this.#cm = new CModule(backend.code, {
-            session: this.#nativeSession,
-            end_address: endBuf,
-            on_end: new NativeCallback(this.#onEnd, "void", []),
-        });
+        const endAddress = (strategy.type === "range") ? strategy.end : NULL;
+        this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress), buffer);
     }
 
     open() {
@@ -71,6 +72,7 @@ export class TraceSession {
         if (this.#threadId !== undefined) {
             Stalker.unfollow(this.#threadId);
             this.#threadId = undefined;
+            endHandlers.delete(this.#handle.toString());
         }
         if (this.#listener !== undefined) {
             this.#listener.detach();
@@ -80,22 +82,34 @@ export class TraceSession {
 
     #followThread(threadId: number) {
         this.#threadId = threadId;
+        endHandlers.set(this.#handle.toString(), this.#onEnd);
         Stalker.follow(threadId, {
-            transform: this.#cm.transform,
-            data: this.#nativeSession,
+            transform: getBackend().transform,
+            data: this.#handle,
         });
     }
 
     #onEnd = () => {
         setImmediate(() => {
-          this.close();
-          this.events.emit("end");
+            this.close();
+            this.events.emit("end");
         });
     };
 }
 
 export interface TraceSessionEvents {
     end: () => void,
+}
+
+class SessionHandle extends NativePointer {
+    constructor(session: NativePointer, public buffer: TraceBuffer) {
+        super(session);
+        Script.bindWeak(this, freeSession.bind(null, session));
+    }
+}
+
+function freeSession(session: NativePointer) {
+    getBackendApi().itrace_session_free(session);
 }
 
 /**
@@ -110,7 +124,9 @@ export class TraceBuffer {
 
     constructor(
         public regionBase: NativePointer,
-        public regionSize: number) {
+        public regionSize: number,
+        release: () => void) {
+        Script.bindWeak(this, release);
     }
 
     static create(config: TraceBufferConfig = {}): TraceBuffer {
@@ -118,10 +134,14 @@ export class TraceBuffer {
         const capacity = roundUpToWordSize(config.capacity ?? 32 * 1024 * 1024);
         const regionSize = roundUpToPageSize(stateSize + capacity);
 
-        const nativeBuffer = Memory.alloc(regionSize);
+        const nativeBuffer = allocateRegion(regionSize);
         nativeBuffer.add(BUFFER_OFFSET_CAPACITY).writePointer(ptr(capacity));
 
-        return new TraceBuffer(nativeBuffer, regionSize);
+        const api = getBackendApi();
+        const region = api.itrace_region_new(nativeBuffer, regionSize);
+        const buffer = new TraceBuffer(nativeBuffer, regionSize, () => api.itrace_region_free(region));
+        regions.set(buffer, region);
+        return buffer;
     }
 
     static open(location: string): TraceBuffer {
@@ -157,9 +177,8 @@ export class TraceBuffer {
                     VM_INHERIT_NONE));
             const localRegionBase = ptr(targetAddress.readU64().toString());
 
-            const buffer = new TraceBuffer(localRegionBase, regionSize);
-            Script.bindWeak(buffer, deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
-            return buffer;
+            return new TraceBuffer(localRegionBase, regionSize,
+                deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
         } finally {
             api.mach_port_deallocate(self, task);
         }
@@ -209,6 +228,52 @@ export interface TraceBufferReaderConfig {
      * Maximum number of bytes per read.
      */
     chunkSize?: number;
+}
+
+function getRegion(buffer: TraceBuffer): NativePointer {
+    const region = regions.get(buffer);
+    if (region === undefined) {
+        throw new Error("a session can only write to a buffer created in this process");
+    }
+    return region;
+}
+
+function allocateRegion(size: number): NativePointer {
+    const api = getPosixApi();
+    const mapAnonymous = (Process.platform === "darwin") ? 0x1000 : 0x20;
+    const base = api.mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | mapAnonymous, -1, 0);
+    if (base.equals(MAP_FAILED)) {
+        throw new Error("unable to allocate trace buffer");
+    }
+    return base;
+}
+
+function _getBackend(): CModule {
+    const onEnd = new NativeCallback(handle => {
+        endHandlers.get(handle.toString())?.();
+    }, "void", ["pointer"]);
+    return new CModule(backend.code, {
+        on_end: onEnd,
+        munmap: Module.getGlobalExportByName("munmap"),
+    });
+}
+
+interface BackendApi {
+    itrace_region_new(buffer: NativePointer, size: number): NativePointer;
+    itrace_region_free(region: NativePointer): void;
+    itrace_session_new(region: NativePointer, endAddress: NativePointer): NativePointer;
+    itrace_session_free(session: NativePointer): void;
+}
+
+function _getBackendApi(): BackendApi {
+    const cm = getBackend();
+    const NF = NativeFunction;
+    return {
+        itrace_region_new: new NF(cm.itrace_region_new, "pointer", ["pointer", "size_t"], nativeOpts),
+        itrace_region_free: new NF(cm.itrace_region_free, "void", ["pointer"], nativeOpts),
+        itrace_session_new: new NF(cm.itrace_session_new, "pointer", ["pointer", "pointer"], nativeOpts),
+        itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
+    } as BackendApi;
 }
 
 function makeBufferReadImpl() {
@@ -361,6 +426,16 @@ function roundUpToPageSize(size: number) {
     return (offset === 0)
         ? size
         : size + (pageSize - offset);
+}
+
+interface PosixApi {
+    mmap(address: NativePointerValue, size: number, protection: number, flags: number, fd: number, offset: number): NativePointer;
+}
+
+function _getPosixApi(): PosixApi {
+    return makeApi<PosixApi>([
+        ["mmap", NativeFunction, "pointer", ["pointer", "size_t", "int", "int", "int", "int64"]],
+    ]);
 }
 
 interface DarwinApi {
