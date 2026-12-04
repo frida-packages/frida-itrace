@@ -43,6 +43,46 @@ sees it freed.
 A buffer created with `TraceBuffer.create()` likewise lives until its
 `TraceBuffer` and every session writing to it are gone.
 
+## Scope
+
+A session can be told what code to trace, or what to leave out:
+
+```js
+const session = new TraceSession(strategy, buffer, {
+    scope: { include: [Process.mainModule, "libfoo.dylib"] },
+});
+```
+
+`include` and `exclude` take modules, module names, and ranges of memory
+(`{ base, size }`). Modules loaded later are out of scope when the scope is
+`include`. The scope is fixed for the life of the session, and the trace
+starts with an event describing it. Samples and patches go in code in scope.
+
+Code out of scope writes no records, and its blocks get no compile events.
+How it runs is up to `execution`:
+
+- `followed` (the default): Stalker still follows it, so callbacks it makes
+  into code in scope are traced.
+- `native`: it runs at full speed, without Stalker. Callbacks it makes into
+  code in scope then run natively too, and code out of scope that the thread
+  is already running when tracing starts is followed, unrecorded, until it
+  returns into scope. Calls through stubs, such as PLT entries and Mach-O
+  `__stubs`, run natively too, but other jumps and tail calls out of scope are
+  followed as with `followed`, and so are calls through 32-bit Arm stubs.
+
+```js
+scope: { include: [Process.mainModule], execution: "native" }
+```
+
+A call into code out of scope shows up as a call whose callee was not
+followed: the next record is from where it returned to. With `followed`, a
+callback in between shows up as code in scope reached from that call, at a
+deeper stack pointer, and when the callback returns, the next record is
+either another callback or where the call returned to. Registers that code
+out of scope changes are not recorded, so the values a reader has for them
+are stale until code in scope writes them again. Gaps from the scope never
+count as `lost`.
+
 ## Samples
 
 A sample reads memory each time an instruction is about to execute, and
@@ -103,10 +143,10 @@ the session is open.
 ## Compatibility
 
 Version 8 needs Frida 17.31.0 or later, whose Gum provides
-`gum_memory_read_into()` and `gum_stalker_iterator_put_chaining_jump()`, holds
-the `data` given to `Stalker.follow()` until the followed thread has left the
-code compiled for it, and releases the callouts of a block that outgrew itself
-when it is compiled again.
+`gum_memory_read_into()` and `gum_stalker_iterator_put_chaining_jump()`, takes
+`exclude` in `Stalker.follow()`'s options, holds the `data` given to it until
+the followed thread has left the code compiled for it, and releases the
+callouts of a block that outgrew itself when it is compiled again.
 
 Version 7 and later use Stalker's user data register, so they require a Frida
 build that provides `getUserDataReg()` on Stalker iterators. Tracers built
@@ -274,6 +314,7 @@ Event types:
 | panic   | 4 | Fatal instrumentation error |
 | sample  | 5 | Sample described        |
 | patch   | 6 | Patch described         |
+| scope   | 7 | Scope of the trace      |
 
 #### compile (type=1)
 
@@ -373,6 +414,20 @@ uint32_t outcome                (branch: 0 = not taken, 1 = taken)
 ```
 
 Ids are unique within a session, across samples and patches.
+
+#### scope (type=7)
+
+Emitted when the session is created with a scope. Code out of scope writes
+no records, so gaps there are by design.
+
+```
+uint32_t selection              (0 = include, 1 = exclude)
+uint32_t execution              (0 = followed, 1 = native)
+uint32_t num_ranges
+range[num_ranges]:              (sorted by base, disjoint)
+    uint64_t base
+    uint64_t size
+```
 
 ## Out-of-process reading
 

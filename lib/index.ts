@@ -31,6 +31,9 @@ const SAMPLE_SOURCES = ["direct", "indirect"];
 const SAMPLE_READS: SampleRead["type"][] = ["bytes", "cstring"];
 const PATCH_KINDS: PatchSpec["type"][] = ["set-register", "skip", "branch", "callout"];
 const BRANCH_OUTCOMES: BranchOutcome[] = ["not-taken", "taken"];
+const SCOPE_SELECTIONS: ScopeSelection[] = ["include", "exclude"];
+const SCOPE_EXECUTIONS: ScopeExecution[] = ["followed", "native"];
+const ADDRESS_SPACE_END = 2 ** 48;
 
 const getBackend = memoize(_getBackend);
 const getBackendApi = memoize(_getBackendApi);
@@ -58,6 +61,8 @@ export class TraceSession {
     events = new EventEmitter() as TypedEmitter<TraceSessionEvents>;
 
     #handle: SessionHandle;
+    #scope: ResolvedScope = { selection: "exclude", ranges: [] };
+    #exclusions: MemoryRange[] = [];
     #threadId: number | undefined;
     #listener: InvocationListener | undefined;
 
@@ -70,6 +75,10 @@ export class TraceSession {
         const endAddress = (strategy.type === "range") ? strategy.end : NULL;
         this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress), buffer);
 
+        if (options.scope !== undefined) {
+            this.#applyScope(options.scope);
+        }
+
         options.samples?.forEach(spec => this.addSample(spec));
         options.patches?.forEach(spec => this.addPatch(spec));
     }
@@ -80,6 +89,7 @@ export class TraceSession {
      */
     addSample(spec: SampleSpec): number {
         const address = spec.address.strip();
+        this.#checkInScope(address);
         const source = parseSampleSource(spec.source);
         const size = (spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize;
         if (size < 1 || size > MAX_SAMPLE_SIZE) {
@@ -104,6 +114,7 @@ export class TraceSession {
      */
     addPatch(spec: PatchSpec): number {
         const address = spec.address.strip();
+        this.#checkInScope(address);
         checkPatchable(spec);
 
         let regIndex = 0;
@@ -164,6 +175,33 @@ export class TraceSession {
         }
     }
 
+    #applyScope(scope: TraceScope) {
+        const selection: ScopeSelection = ("include" in scope) ? "include" : "exclude";
+        const execution = scope.execution ?? "followed";
+        const ranges = mergeRanges((("include" in scope) ? scope.include : scope.exclude).map(resolveScopeTarget));
+
+        const described = Memory.alloc(Math.max(ranges.length, 1) * 16);
+        ranges.forEach(({ base, size }, i) => {
+            described.add(i * 16).writePointer(base);
+            described.add(i * 16 + 8).writeU64(size);
+        });
+        getBackendApi().itrace_session_set_scope(this.#handle, SCOPE_SELECTIONS.indexOf(selection),
+            SCOPE_EXECUTIONS.indexOf(execution), described, ranges.length);
+
+        this.#scope = { selection, ranges };
+        if (execution === "native") {
+            this.#exclusions = (selection === "include") ? complementOf(ranges) : ranges;
+        }
+    }
+
+    #checkInScope(address: NativePointer) {
+        const { selection, ranges } = this.#scope;
+        const inRanges = ranges.some(({ base, size }) => address.compare(base) >= 0 && address.compare(base.add(size)) < 0);
+        if (inRanges !== (selection === "include")) {
+            throw new Error(`${address} is out of the trace's scope`);
+        }
+    }
+
     #removeProbe(id: number) {
         const address = Memory.alloc(Process.pointerSize);
         if (!getBackendApi().itrace_session_remove_probe(this.#handle, id, address)) {
@@ -191,7 +229,8 @@ export class TraceSession {
         Stalker.follow(threadId, {
             transform: getBackend().transform,
             data: this.#handle,
-        });
+            exclude: this.#exclusions,
+        } as StalkerOptions);
     }
 
     #onEnd = () => {
@@ -207,8 +246,39 @@ export interface TraceSessionEvents {
 }
 
 export interface TraceSessionOptions {
+    /**
+     * Code to trace, or to leave out. Code out of scope runs unrecorded.
+     */
+    scope?: TraceScope;
+
     samples?: SampleSpec[];
     patches?: PatchSpec[];
+}
+
+export type TraceScope = (
+    | { include: ScopeTarget[] }
+    | { exclude: ScopeTarget[] }
+) & {
+    /**
+     * How code out of scope runs: `followed` by Stalker, which then sees
+     * callbacks it makes into code in scope, or `native`, at full speed but
+     * with those callbacks running natively too. Defaults to `followed`.
+     */
+    execution?: ScopeExecution;
+};
+
+export type ScopeSelection = "include" | "exclude";
+
+export type ScopeExecution = "followed" | "native";
+
+/**
+ * A module, a module's name, or a range of memory.
+ */
+export type ScopeTarget = Module | string | MemoryRange;
+
+interface ResolvedScope {
+    selection: ScopeSelection;
+    ranges: MemoryRange[];
 }
 
 export type PatchSpec =
@@ -454,6 +524,49 @@ export interface TraceBufferReaderConfig {
     chunkSize?: number;
 }
 
+function resolveScopeTarget(target: ScopeTarget): MemoryRange {
+    if (typeof target === "string") {
+        target = Process.getModuleByName(target);
+    }
+    return { base: target.base.strip(), size: target.size };
+}
+
+function mergeRanges(ranges: MemoryRange[]): MemoryRange[] {
+    const merged: MemoryRange[] = [];
+    for (const range of ranges.sort((a, b) => a.base.compare(b.base))) {
+        const last = merged[merged.length - 1];
+        if (last !== undefined && range.base.compare(last.base.add(last.size)) <= 0) {
+            const end = Math.max(endOf(last), endOf(range));
+            merged[merged.length - 1] = { base: last.base, size: end - addressOf(last.base) };
+        } else {
+            merged.push(range);
+        }
+    }
+    return merged;
+}
+
+function complementOf(ranges: MemoryRange[]): MemoryRange[] {
+    const gaps: MemoryRange[] = [];
+    let start = 0;
+    for (const range of ranges) {
+        const base = addressOf(range.base);
+        if (base > start) {
+            gaps.push({ base: ptr(start), size: base - start });
+        }
+        start = endOf(range);
+    }
+    gaps.push({ base: ptr(start), size: ADDRESS_SPACE_END - start });
+    return gaps;
+}
+
+function endOf({ base, size }: MemoryRange): number {
+    return addressOf(base) + size;
+}
+
+function addressOf(pointer: NativePointer): number {
+    return uint64(pointer.toString()).toNumber();
+}
+
 function parseSampleSource(source: string | SampleSource): SampleSource {
     if (typeof source !== "string") {
         return source;
@@ -556,6 +669,8 @@ interface BackendApi {
     itrace_region_free(region: NativePointer): void;
     itrace_session_new(region: NativePointer, endAddress: NativePointer): NativePointer;
     itrace_session_free(session: NativePointer): void;
+    itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
+        count: number): void;
     itrace_session_add_sample(session: NativePointer, address: NativePointer, regIndex: number, offset: number,
         source: number, read: number, size: number): number;
     itrace_session_add_patch(session: NativePointer, address: NativePointer, kind: number, regIndex: number, value: UInt64,
@@ -573,6 +688,8 @@ function _getBackendApi(): BackendApi {
         itrace_region_free: new NF(cm.itrace_region_free, "void", ["pointer"], nativeOpts),
         itrace_session_new: new NF(cm.itrace_session_new, "pointer", ["pointer", "pointer"], nativeOpts),
         itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
+        itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
+            ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),
         itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
             ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32"], nativeOpts),
         itrace_session_add_patch: new NF(cm.itrace_session_add_patch, "uint32",

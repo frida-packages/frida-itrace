@@ -33,6 +33,7 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_EVENT_PANIC   4
 #define ITRACE_EVENT_SAMPLE  5
 #define ITRACE_EVENT_PATCH   6
+#define ITRACE_EVENT_SCOPE   7
 
 #define ITRACE_EVENT_POSITION_SIZE 8
 #define ITRACE_EVENT_HEADER_SIZE 16
@@ -73,6 +74,7 @@ typedef enum _ITraceSampleRead ITraceSampleRead;
 typedef enum _ITraceSampleStatus ITraceSampleStatus;
 typedef enum _ITraceBranchOutcome ITraceBranchOutcome;
 typedef enum _ITraceInstructionFate ITraceInstructionFate;
+typedef enum _ITraceScopeSelection ITraceScopeSelection;
 typedef void (* ITraceCallout) (GumCpuContext * cpu_context, gpointer user_data);
 
 enum _ITraceState
@@ -150,6 +152,12 @@ enum _ITraceInstructionFate
   ITRACE_INSTRUCTION_REDIRECTED,
 };
 
+enum _ITraceScopeSelection
+{
+  ITRACE_SCOPE_INCLUDE,
+  ITRACE_SCOPE_EXCLUDE,
+};
+
 enum _ITraceSampleSource
 {
   ITRACE_SAMPLE_SOURCE_DIRECT,
@@ -206,12 +214,15 @@ struct _ITraceSession
   GArray * probes;
   guint32 next_probe_id;
   GHashTable * blocks;
+  ITraceScopeSelection scope_selection;
+  GArray * scope_ranges;
 };
 
 extern void on_end (ITraceSession * session);
 extern int munmap (void * address, gsize size);
 extern void itrace_write_impl (void);
 
+static gboolean is_in_scope (ITraceSession * session, GumAddress address);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void collect_probes (ITraceSession * session, GumAddress address, GArray * probes);
@@ -293,6 +304,8 @@ itrace_session_new (ITraceRegion * region,
   session->probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
   session->next_probe_id = 1;
   session->blocks = g_hash_table_new_full (NULL, NULL, NULL, NULL);
+  session->scope_selection = ITRACE_SCOPE_EXCLUDE;
+  session->scope_ranges = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
 
   return session;
 }
@@ -300,11 +313,34 @@ itrace_session_new (ITraceRegion * region,
 void
 itrace_session_free (ITraceSession * session)
 {
+  g_array_free (session->scope_ranges, TRUE);
   g_hash_table_unref (session->blocks);
   g_array_free (session->probes, TRUE);
   g_mutex_clear (&session->probe_lock);
   g_object_unref (session->modules);
   g_free (session);
+}
+
+void
+itrace_session_set_scope (ITraceSession * session,
+                          ITraceScopeSelection selection,
+                          guint32 execution,
+                          const GumMemoryRange * ranges,
+                          guint32 count)
+{
+  session->scope_selection = selection;
+  g_array_append_vals (session->scope_ranges, ranges, count);
+
+  gsize ranges_size = count * sizeof (GumMemoryRange);
+  guint8 * p = begin_event (session, ITRACE_EVENT_SCOPE, 12 + ranges_size);
+
+  guint32 selection_value = selection;
+  memcpy (p, &selection_value, 4);
+  memcpy (p + 4, &execution, 4);
+  memcpy (p + 8, &count, 4);
+  memcpy (p + 12, ranges, ranges_size);
+
+  end_event (session);
 }
 
 guint32
@@ -446,6 +482,7 @@ transform (GumStalkerIterator * iterator,
 
   guint num_instructions = 0;
   GumAddress block_address = 0;
+  gboolean in_scope = TRUE;
 #if defined (HAVE_I386)
   guint log_buf_offset = 8;
 #else
@@ -465,6 +502,7 @@ transform (GumStalkerIterator * iterator,
     if (is_first_in_block)
     {
       block_address = insn->address;
+      in_scope = is_in_scope (session, block_address);
 
 #if defined (HAVE_ARM64)
       ITraceBlockWrite lr_write = { 0, 33 };
@@ -480,6 +518,12 @@ transform (GumStalkerIterator * iterator,
     if (session->end_address == insn->address)
     {
       gum_stalker_iterator_put_callout (iterator, on_end_instruction_hit, session, NULL);
+    }
+
+    if (!in_scope)
+    {
+      gum_stalker_iterator_keep (iterator);
+      continue;
     }
 
     collect_probes (session, insn->address, probes);
@@ -717,6 +761,13 @@ transform (GumStalkerIterator * iterator,
 #endif
   }
 
+  if (!in_scope)
+  {
+    g_array_free (probes, TRUE);
+    g_array_free (writes, TRUE);
+    return;
+  }
+
   guint32 block_size = (insn->address + insn->size) - block_address;
   guint16 terminator = classify_terminator (capstone, insn);
 #if defined (HAVE_I386)
@@ -801,6 +852,31 @@ transform (GumStalkerIterator * iterator,
   g_array_free (probes, TRUE);
   g_array_free (writes, TRUE);
   g_free (name_buf);
+}
+
+static gboolean
+is_in_scope (ITraceSession * session,
+             GumAddress address)
+{
+  GArray * ranges = session->scope_ranges;
+  gboolean in_ranges = FALSE;
+
+  guint low = 0;
+  guint high = ranges->len;
+  while (low != high && !in_ranges)
+  {
+    guint mid = (low + high) / 2;
+    const GumMemoryRange * range = &g_array_index (ranges, GumMemoryRange, mid);
+
+    if (address < range->base_address)
+      high = mid;
+    else if (address >= range->base_address + range->size)
+      low = mid + 1;
+    else
+      in_ranges = TRUE;
+  }
+
+  return in_ranges == (session->scope_selection == ITRACE_SCOPE_INCLUDE);
 }
 
 static void
