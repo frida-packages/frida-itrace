@@ -123,7 +123,7 @@ uint64_t compiled_address
 uint32_t compiled_size
 uint64_t module_base            (0 if no module)
 uint16_t module_path_size       (0 if no module)
-uint16_t reserved
+uint16_t terminator             (how the block's last instruction leaves it)
 write[num_writes]:
     uint32_t block_offset
     uint32_t reg_index
@@ -131,6 +131,22 @@ char     name[name_size]
 char     module_path[module_path_size]
 uint8_t  code[block_size]
 ```
+
+The `terminator` tells a reader how control leaves the block, which is
+what it needs to follow calls and returns:
+
+| Terminator | Value | Last instruction                                    |
+|------------|-------|-----------------------------------------------------|
+| other      | 0     | None that branches; execution falls through         |
+| call       | 1     | A call, e.g. BL, BLR, BLRAA, CALL                   |
+| return     | 2     | A return, e.g. RET, RETAA, RETAB, RET imm           |
+| jump       | 3     | Any other branch, e.g. B, B.cond, CBZ, BR, JMP, Jcc |
+
+A call always ends its block, so the next record is either the callee's
+first block or, when the callee was not followed, the block at the
+return address: `block_address + block_size`. The one exception is an
+x86 call to the next instruction, which only reads the program counter
+and stays inside its block.
 
 #### start (type=2)
 

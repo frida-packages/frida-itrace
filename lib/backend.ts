@@ -40,6 +40,7 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_BLOCK_ADDRESS_MASK (((guint64) 1 << ITRACE_RECORD_SIZE_SHIFT) - 1)
 
 typedef enum _ITraceState ITraceState;
+typedef enum _ITraceTerminator ITraceTerminator;
 typedef struct _ITraceSession ITraceSession;
 typedef struct _ITraceBuffer ITraceBuffer;
 typedef struct _ITraceBlockWrite ITraceBlockWrite;
@@ -50,6 +51,14 @@ enum _ITraceState
   ITRACE_STATE_STARTING,
   ITRACE_STATE_STARTED,
   ITRACE_STATE_ENDED,
+};
+
+enum _ITraceTerminator
+{
+  ITRACE_TERMINATOR_OTHER,
+  ITRACE_TERMINATOR_CALL,
+  ITRACE_TERMINATOR_RETURN,
+  ITRACE_TERMINATOR_JUMP,
 };
 
 struct _ITraceBuffer
@@ -91,6 +100,7 @@ extern void on_end (void);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
 static gboolean ends_block (csh capstone, const cs_insn * insn);
+static ITraceTerminator classify_terminator (csh capstone, const cs_insn * insn);
 
 #if defined (HAVE_I386)
 
@@ -422,6 +432,7 @@ transform (GumStalkerIterator * iterator,
   }
 
   guint32 block_size = (insn->address + insn->size) - block_address;
+  guint16 terminator = classify_terminator (capstone, insn);
 #if defined (HAVE_I386)
   guint32 compiled_code_size = gum_x86_writer_offset (cw);
 #else
@@ -465,7 +476,7 @@ transform (GumStalkerIterator * iterator,
       4 +                  /* compiled_size */
       8 +                  /* module_base */
       2 +                  /* module_path_size */
-      2 +                  /* reserved */
+      2 +                  /* terminator */
       writes_size +
       name_size +
       module_path_size +
@@ -484,8 +495,7 @@ transform (GumStalkerIterator * iterator,
   memcpy (p, &compiled_code_size, 4); p += 4;
   memcpy (p, &module_base, 8); p += 8;
   memcpy (p, &module_path_size, 2); p += 2;
-  guint16 reserved = 0;
-  memcpy (p, &reserved, 2); p += 2;
+  memcpy (p, &terminator, 2); p += 2;
 
   memcpy (p, writes->data, writes_size); p += writes_size;
 
@@ -607,6 +617,22 @@ ends_block (csh capstone,
   return cs_insn_group (capstone, insn, CS_GRP_CALL) ||
       cs_insn_group (capstone, insn, CS_GRP_JUMP) ||
       cs_insn_group (capstone, insn, CS_GRP_RET);
+}
+
+static ITraceTerminator
+classify_terminator (csh capstone,
+                     const cs_insn * insn)
+{
+  if (!ends_block (capstone, insn))
+    return ITRACE_TERMINATOR_OTHER;
+
+  if (cs_insn_group (capstone, insn, CS_GRP_CALL))
+    return ITRACE_TERMINATOR_CALL;
+
+  if (cs_insn_group (capstone, insn, CS_GRP_RET))
+    return ITRACE_TERMINATOR_RETURN;
+
+  return ITRACE_TERMINATOR_JUMP;
 }
 
 static void
