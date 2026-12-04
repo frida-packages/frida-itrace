@@ -90,6 +90,7 @@ extern void on_end (void);
 
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
+static gboolean ends_block (csh capstone, const cs_insn * insn);
 
 #if defined (HAVE_I386)
 
@@ -159,7 +160,7 @@ transform (GumStalkerIterator * iterator,
     num_instructions++;
 
     gboolean is_first_in_block = num_instructions == 1;
-    gboolean is_last_in_block = cs_insn_group (capstone, insn, CS_GRP_JUMP) || cs_insn_group (capstone, insn, CS_GRP_RET);
+    gboolean is_last_in_block = ends_block (capstone, insn);
 
     if (is_first_in_block)
       block_address = insn->address;
@@ -589,6 +590,23 @@ on_end_instruction_hit (GumCpuContext * cpu_context,
   emit_event (ITRACE_EVENT_END, NULL, 0);
 
   on_end ();
+}
+
+static gboolean
+ends_block (csh capstone,
+            const cs_insn * insn)
+{
+#if defined (HAVE_I386)
+  if (cs_insn_group (capstone, insn, CS_GRP_CALL))
+  {
+    const cs_x86_op * target = &insn->detail->x86.operands[0];
+    return target->type != X86_OP_IMM || (guint64) target->imm != insn->address + insn->size;
+  }
+#endif
+
+  return cs_insn_group (capstone, insn, CS_GRP_CALL) ||
+      cs_insn_group (capstone, insn, CS_GRP_JUMP) ||
+      cs_insn_group (capstone, insn, CS_GRP_RET);
 }
 
 static void
