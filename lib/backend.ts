@@ -74,6 +74,7 @@ typedef struct _ITraceBlockWrite ITraceBlockWrite;
 typedef enum _ITraceOverrun ITraceOverrun;
 typedef struct _ITraceProbe ITraceProbe;
 typedef enum _ITraceProbeKind ITraceProbeKind;
+typedef enum _ITraceProbeSite ITraceProbeSite;
 typedef enum _ITraceSampleSource ITraceSampleSource;
 typedef enum _ITraceSampleRead ITraceSampleRead;
 typedef enum _ITraceSampleStatus ITraceSampleStatus;
@@ -146,6 +147,12 @@ enum _ITraceProbeKind
   ITRACE_PROBE_CALLOUT,
 };
 
+enum _ITraceProbeSite
+{
+  ITRACE_SITE_ADDRESS,
+  ITRACE_SITE_SYSCALLS,
+};
+
 enum _ITraceBranchOutcome
 {
   ITRACE_BRANCH_NOT_TAKEN,
@@ -201,6 +208,7 @@ struct _ITraceSampleCondition
 struct _ITraceProbe
 {
   GumAddress address;
+  ITraceProbeSite site;
   guint32 id;
   ITraceProbeKind kind;
   ITraceSession * session;
@@ -239,6 +247,7 @@ struct _ITraceSession
   GArray * probes;
   guint32 next_probe_id;
   GHashTable * blocks;
+  GHashTable * syscall_blocks;
   ITraceScopeSelection scope_selection;
   GArray * scope_ranges;
 };
@@ -250,7 +259,7 @@ extern void itrace_write_impl (void);
 static gboolean is_in_scope (ITraceSession * session, GumAddress address);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
-static void collect_probes (ITraceSession * session, GumAddress address, GArray * probes);
+static void collect_probes (ITraceSession * session, GumAddress address, gboolean at_syscall, GArray * probes);
 static ITraceInstructionFate put_patches (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes,
     guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static void on_patch_hit (GumCpuContext * cpu_context, gpointer user_data);
@@ -262,7 +271,7 @@ static void free_probe (ITraceProbe * probe);
 static gboolean is_syscall (const cs_insn * insn);
 static void add_syscall_results (cs_regs regs, uint8_t * num_regs);
 static gboolean contains_register (const cs_regs regs, uint8_t num_regs, guint16 reg);
-static void remember_block (ITraceSession * session, GumAddress start, GumAddress end);
+static void remember_block (ITraceSession * session, GumAddress start, GumAddress end, gboolean contains_syscall);
 static gboolean ends_block (csh capstone, const cs_insn * insn);
 static ITraceTerminator classify_terminator (csh capstone, const cs_insn * insn);
 static GumAddress branch_target (const cs_insn * insn);
@@ -341,6 +350,7 @@ itrace_session_new (ITraceRegion * region,
   session->probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
   session->next_probe_id = 1;
   session->blocks = g_hash_table_new_full (NULL, NULL, NULL, NULL);
+  session->syscall_blocks = g_hash_table_new_full (NULL, NULL, NULL, NULL);
   session->scope_selection = ITRACE_SCOPE_EXCLUDE;
   session->scope_ranges = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
 
@@ -351,6 +361,7 @@ void
 itrace_session_free (ITraceSession * session)
 {
   g_array_free (session->scope_ranges, TRUE);
+  g_hash_table_unref (session->syscall_blocks);
   g_hash_table_unref (session->blocks);
   g_array_free (session->probes, TRUE);
   g_mutex_clear (&session->probe_lock);
@@ -382,6 +393,7 @@ itrace_session_set_scope (ITraceSession * session,
 
 guint32
 itrace_session_add_sample (ITraceSession * session,
+                           ITraceProbeSite site,
                            GumAddress address,
                            guint32 reg_index,
                            gint64 offset,
@@ -396,6 +408,7 @@ itrace_session_add_sample (ITraceSession * session,
 {
   ITraceProbe probe = {
     .address = address,
+    .site = site,
     .kind = ITRACE_PROBE_SAMPLE,
     .reg_index = reg_index,
     .size = size,
@@ -422,6 +435,7 @@ itrace_session_add_sample (ITraceSession * session,
   memcpy (p + 24, &size, 4);
   p[28] = source;
   p[29] = read;
+  p[30] = site;
   p[31] = length;
   memcpy (p + 32, &length_reg_index, 4);
   memcpy (p + 36, &length_scale, 4);
@@ -521,6 +535,28 @@ itrace_session_find_blocks (ITraceSession * session,
   return n;
 }
 
+guint
+itrace_session_find_syscall_blocks (ITraceSession * session,
+                                    GumAddress * starts,
+                                    guint capacity)
+{
+  guint n = 0;
+
+  g_mutex_lock (&session->probe_lock);
+  GHashTableIter iter;
+  gpointer start;
+  g_hash_table_iter_init (&iter, session->syscall_blocks);
+  while (g_hash_table_iter_next (&iter, &start, NULL))
+  {
+    if (n != capacity)
+      starts[n] = GPOINTER_TO_SIZE (start);
+    n++;
+  }
+  g_mutex_unlock (&session->probe_lock);
+
+  return n;
+}
+
 void
 transform (GumStalkerIterator * iterator,
            GumStalkerOutput * output,
@@ -537,6 +573,7 @@ transform (GumStalkerIterator * iterator,
   guint num_instructions = 0;
   GumAddress block_address = 0;
   gboolean in_scope = TRUE;
+  gboolean contains_syscall = FALSE;
 #if defined (HAVE_I386)
   guint log_buf_offset = 8;
 #else
@@ -580,11 +617,14 @@ transform (GumStalkerIterator * iterator,
       continue;
     }
 
-    collect_probes (session, insn->address, probes);
+    gboolean insn_is_syscall = is_syscall (insn);
+    contains_syscall |= insn_is_syscall;
+
+    collect_probes (session, insn->address, insn_is_syscall, probes);
     ITraceInstructionFate fate = put_patches (iterator, session, probes, insn->address - block_address, &log_buf_offset, writes);
     put_samples (iterator, cw, session, probes);
 
-    gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && is_syscall (insn);
+    gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && insn_is_syscall;
     gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
         fate == ITRACE_INSTRUCTION_REDIRECTED;
 
@@ -840,7 +880,7 @@ transform (GumStalkerIterator * iterator,
 #endif
   GumAddress compiled_address = cw->pc - compiled_code_size;
 
-  remember_block (session, block_address, block_address + block_size);
+  remember_block (session, block_address, block_address + block_size, contains_syscall);
 
   GumModule * m = gum_module_map_find (session->modules, block_address);
 
@@ -1037,6 +1077,7 @@ on_end_instruction_hit (GumCpuContext * cpu_context,
 static void
 collect_probes (ITraceSession * session,
                 GumAddress address,
+                gboolean at_syscall,
                 GArray * probes)
 {
   g_array_set_size (probes, 0);
@@ -1046,7 +1087,8 @@ collect_probes (ITraceSession * session,
   for (guint i = 0; i != all->len; i++)
   {
     const ITraceProbe * probe = &g_array_index (all, ITraceProbe, i);
-    if (probe->address == address)
+    gboolean applies = (probe->site == ITRACE_SITE_SYSCALLS) ? at_syscall : probe->address == address;
+    if (applies)
       g_array_append_vals (probes, probe, 1);
   }
   g_mutex_unlock (&session->probe_lock);
@@ -1286,10 +1328,13 @@ contains_register (const cs_regs regs,
 static void
 remember_block (ITraceSession * session,
                 GumAddress start,
-                GumAddress end)
+                GumAddress end,
+                gboolean contains_syscall)
 {
   g_mutex_lock (&session->probe_lock);
   g_hash_table_insert (session->blocks, GSIZE_TO_POINTER (start), GSIZE_TO_POINTER (end));
+  if (contains_syscall)
+    g_hash_table_insert (session->syscall_blocks, GSIZE_TO_POINTER (start), NULL);
   g_mutex_unlock (&session->probe_lock);
 }
 

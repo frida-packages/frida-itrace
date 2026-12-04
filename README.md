@@ -130,6 +130,54 @@ session.addSample({
 Samples can be added and removed while the session is open. Stalker then
 compiles the blocks holding their addresses again.
 
+### Syscalls
+
+A sample can go before every syscall instruction in scope (SVC on arm64, SYSCALL
+on x86_64) in place of one address, which shows what syscalls made inline,
+without libc, were given. With conditions on the register holding the syscall's
+number, a list of such samples describes a table of syscalls and the arguments
+worth reading:
+
+```js
+const path = { type: "cstring", maxSize: 1024 };
+const syscalls = [
+    { when: { register: "x16", equals: 338 }, source: "x0", read: path },
+    { when: { register: "x16", equals: 466 }, source: "x1", read: path },
+    {
+        when: [{ register: "x16", equals: 0 }, { register: "x0", equals: 338 }],
+        source: "x1",
+        read: path,
+    },
+    {
+        when: { register: "x16", equals: 202 },
+        source: "x0",
+        read: { type: "bytes", size: { register: "x1", scale: 4, max: 48 } },
+    },
+    {
+        when: { register: "x16", equals: 274 },
+        source: "x0",
+        read: { type: "bytes", size: { register: "x1", max: 4096 } },
+    },
+];
+const session = new TraceSession(strategy, buffer, {
+    samples: syscalls.map(sample => ({ site: "syscalls", ...sample })),
+});
+```
+
+These are `stat64()`'s path, `faccessat()`'s, `stat64()`'s again when made
+through `syscall(2)`, which passes 0 in x16 and the number in x0, moving the
+arguments up a register, then `sysctl()`'s MIB, whose length is x1 integers,
+and `sysctlbyname()`'s name, whose length is in x1.
+
+The number is in x16 on Apple OSes (negative for Mach traps), x8 on GNU/Linux
+arm64, and rax on x86_64, where Apple OSes add a class in bits 24 and up
+(`0x2000000` for BSD syscalls). Each condition is checked inline, one after
+another, so a syscall that no sample applies to costs a few instructions per
+sample and never a callout. Integer arguments need no sample, as they are in
+the block records already, and so is what a syscall returns. Stalker compiles
+every block with a syscall instruction again when a sample like this is added
+or removed.
+
 ## Patches
 
 A patch changes what an instruction does each time it is about to execute,
@@ -413,14 +461,14 @@ Payload is the raw message bytes; length equals `payload_size`.
 Emitted when a sample is added, before any of its records.
 
 ```
-uint64_t address                (of the instruction)
+uint64_t address                (of the instruction, or 0)
 uint32_t sample_id
 uint32_t reg_index              (in the start event's register list)
 int64_t  offset
 uint32_t size                   (bytes, or the most read with a length from a register)
 uint8_t  source                 (0 = register + offset, 1 = pointer read from there)
 uint8_t  read                   (0 = bytes, 1 = C string)
-uint8_t  reserved
+uint8_t  site                   (0 = the instruction at address, 1 = every syscall instruction)
 uint8_t  length                 (0 = size, 1 = register × scale)
 uint32_t length_reg_index       (in the start event's register list)
 uint32_t length_scale

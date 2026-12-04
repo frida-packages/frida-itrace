@@ -32,6 +32,7 @@ const SAMPLE_READS: SampleRead["type"][] = ["bytes", "cstring"];
 const SAMPLE_LENGTHS = ["fixed", "register"];
 const MAX_SAMPLE_CONDITIONS = 4;
 const SAMPLE_CONDITION_SIZE = 16;
+const SAMPLE_SITES = ["address", "syscalls"];
 const PATCH_KINDS: PatchSpec["type"][] = ["set-register", "skip", "branch", "callout"];
 const BRANCH_OUTCOMES: BranchOutcome[] = ["not-taken", "taken"];
 const SCOPE_SELECTIONS: ScopeSelection[] = ["include", "exclude"];
@@ -66,6 +67,7 @@ export class TraceSession {
     #handle: SessionHandle;
     #scope: ResolvedScope = { selection: "exclude", ranges: [] };
     #exclusions: MemoryRange[] = [];
+    #syscallSamples = new Set<number>();
     #threadId: number | undefined;
     #listener: InvocationListener | undefined;
 
@@ -87,25 +89,38 @@ export class TraceSession {
     }
 
     /**
-     * Reads memory each time the instruction at `spec.address` is about to
-     * execute, and returns the sample's id.
+     * Reads memory each time the instruction at `spec.address`, or each
+     * syscall instruction, is about to execute, and returns the sample's id.
      */
     addSample(spec: SampleSpec): number {
-        const address = spec.address.strip();
-        this.#checkInScope(address);
+        const address = ("address" in spec) ? spec.address.strip() : NULL;
+        if ("address" in spec) {
+            this.#checkInScope(address);
+        }
         const source = parseSampleSource(spec.source);
         const length = parseSampleLength((spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize);
         const conditions = parseSampleConditions(spec.when);
-        const id = getBackendApi().itrace_session_add_sample(this.#handle, address, registerIndex(source.register),
-            source.offset ?? 0, SAMPLE_SOURCES.indexOf(source.indirect ? "indirect" : "direct"),
+        const site = ("address" in spec) ? "address" : spec.site;
+        const id = getBackendApi().itrace_session_add_sample(this.#handle, SAMPLE_SITES.indexOf(site), address,
+            registerIndex(source.register), source.offset ?? 0, SAMPLE_SOURCES.indexOf(source.indirect ? "indirect" : "direct"),
             SAMPLE_READS.indexOf(spec.read.type), length.max, SAMPLE_LENGTHS.indexOf(length.kind), length.regIndex,
             length.scale, conditions.described, conditions.count);
-        this.#invalidate(address);
+        if (site === "syscalls") {
+            this.#syscallSamples.add(id);
+            this.#invalidateSyscalls();
+        } else {
+            this.#invalidate(address);
+        }
         return id;
     }
 
     removeSample(id: number) {
-        this.#removeProbe(id);
+        const address = this.#removeProbe(id);
+        if (this.#syscallSamples.delete(id)) {
+            this.#invalidateSyscalls();
+        } else {
+            this.#invalidate(address);
+        }
     }
 
     /**
@@ -147,7 +162,7 @@ export class TraceSession {
     }
 
     removePatch(id: number) {
-        this.#removeProbe(id);
+        this.#invalidate(this.#removeProbe(id));
     }
 
     open() {
@@ -203,22 +218,39 @@ export class TraceSession {
         }
     }
 
-    #removeProbe(id: number) {
+    #removeProbe(id: number): NativePointer {
         const address = Memory.alloc(Process.pointerSize);
         if (!getBackendApi().itrace_session_remove_probe(this.#handle, id, address)) {
             throw new Error(`no probe with id ${id}`);
         }
-        this.#invalidate(address.readPointer());
+        return address.readPointer();
     }
 
     #invalidate(address: NativePointer) {
+        const starts = Memory.alloc(MAX_BLOCKS_PER_ADDRESS * 8);
+        const n = getBackendApi().itrace_session_find_blocks(this.#handle, address, starts, MAX_BLOCKS_PER_ADDRESS);
+        this.#invalidateBlocks(starts, n);
+    }
+
+    #invalidateSyscalls() {
+        const api = getBackendApi();
+        let capacity = 0;
+        let starts: NativePointer;
+        let n: number;
+        do {
+            capacity = Math.max(capacity * 2, MAX_BLOCKS_PER_ADDRESS);
+            starts = Memory.alloc(capacity * 8);
+            n = api.itrace_session_find_syscall_blocks(this.#handle, starts, capacity);
+        } while (n > capacity);
+        this.#invalidateBlocks(starts, n);
+    }
+
+    #invalidateBlocks(starts: NativePointer, n: number) {
         const threadId = this.#threadId;
         if (threadId === undefined) {
             return;
         }
 
-        const starts = Memory.alloc(MAX_BLOCKS_PER_ADDRESS * 8);
-        const n = getBackendApi().itrace_session_find_blocks(this.#handle, address, starts, MAX_BLOCKS_PER_ADDRESS);
         for (let i = 0; i !== n; i++) {
             Stalker.invalidate(threadId, starts.add(i * 8).readPointer());
         }
@@ -331,12 +363,20 @@ export interface PatchCalloutSpec {
     data?: NativePointer;
 }
 
-export interface SampleSpec {
+export type SampleSpec = SampleSite & SampleDetails;
+
+export type SampleSite =
     /**
      * Address of the instruction to sample before.
      */
-    address: NativePointer;
+    | { address: NativePointer }
+    /**
+     * Every syscall instruction in scope.
+     */
+    | { site: "syscalls" }
+    ;
 
+export interface SampleDetails {
     /**
      * Where the memory is: a register, an offset from one, or a pointer read
      * from there. As a string: `"x1"`, `"x1+8"`, `"[x1]"` or `"[x1+8]"`.
@@ -733,14 +773,15 @@ interface BackendApi {
     itrace_session_free(session: NativePointer): void;
     itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
         count: number): void;
-    itrace_session_add_sample(session: NativePointer, address: NativePointer, regIndex: number, offset: number,
-        source: number, read: number, size: number, length: number, lengthRegIndex: number, lengthScale: number,
-        conditions: NativePointer, numConditions: number): number;
+    itrace_session_add_sample(session: NativePointer, site: number, address: NativePointer, regIndex: number,
+        offset: number, source: number, read: number, size: number, length: number, lengthRegIndex: number,
+        lengthScale: number, conditions: NativePointer, numConditions: number): number;
     itrace_session_add_patch(session: NativePointer, address: NativePointer, kind: number, regIndex: number, value: UInt64,
         outcome: number, callout: NativePointer, calloutData: NativePointer): number;
     itrace_session_remove_probe(session: NativePointer, id: number, address: NativePointer): number;
     itrace_session_find_blocks(session: NativePointer, address: NativePointer, starts: NativePointer,
         capacity: number): number;
+    itrace_session_find_syscall_blocks(session: NativePointer, starts: NativePointer, capacity: number): number;
 }
 
 function _getBackendApi(): BackendApi {
@@ -754,13 +795,15 @@ function _getBackendApi(): BackendApi {
         itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
             ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),
         itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
-            ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32", "uint", "uint32", "uint32", "pointer", "uint32"],
-            nativeOpts),
+            ["pointer", "uint", "pointer", "uint32", "int64", "uint", "uint", "uint32", "uint", "uint32", "uint32", "pointer",
+                "uint32"], nativeOpts),
         itrace_session_add_patch: new NF(cm.itrace_session_add_patch, "uint32",
             ["pointer", "pointer", "uint", "uint32", "uint64", "uint", "pointer", "pointer"], nativeOpts),
         itrace_session_remove_probe: new NF(cm.itrace_session_remove_probe, "bool", ["pointer", "uint32", "pointer"], nativeOpts),
         itrace_session_find_blocks: new NF(cm.itrace_session_find_blocks, "uint",
             ["pointer", "pointer", "pointer", "uint"], nativeOpts),
+        itrace_session_find_syscall_blocks: new NF(cm.itrace_session_find_syscall_blocks, "uint",
+            ["pointer", "pointer", "uint"], nativeOpts),
     } as BackendApi;
 }
 
