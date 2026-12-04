@@ -182,7 +182,7 @@ export class TraceBufferReader {
     #lost: NativePointer;
 
     get lost(): number {
-        return this.#lost.readPointer().toUInt32();
+        return this.#lost.readU64().toNumber();
     }
 
     constructor(
