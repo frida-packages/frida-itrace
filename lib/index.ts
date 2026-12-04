@@ -1,12 +1,19 @@
 import * as backend from "./backend.js";
+import * as reader from "./reader.js";
 
 import EventEmitter from "events";
 import type { TypedEmitter } from "tiny-typed-emitter";
 
-const POINTER_SIZE = Process.pointerSize;
+const BUFFER_HEADER_SIZE = 128;
+const BUFFER_OFFSET_LOST = 16;
+const BUFFER_OFFSET_EVENTS_WAITING = 32;
+const BUFFER_OFFSET_CAPACITY = 40;
+const BUFFER_OFFSET_EVENT_CAPACITY = 48;
+const BUFFER_OFFSET_OVERRUN = 56;
 
-const BUFFER_OFFSET_LOST = 2 * POINTER_SIZE;
-const BUFFER_OFFSET_CAPACITY = 3 * POINTER_SIZE;
+const MIN_CAPACITY = 64 * 1024;
+
+const OVERRUN_POLICIES: OverrunPolicy[] = ["drop-newest", "drop-oldest"];
 
 const PROT_READ = 1;
 const PROT_WRITE = 2;
@@ -17,10 +24,9 @@ const KERN_SUCCESS = 0;
 const VM_FLAGS_ANYWHERE = 1;
 const VM_INHERIT_NONE = 2;
 
-const _bufferRead = makeBufferReadImpl();
-
 const getBackend = memoize(_getBackend);
 const getBackendApi = memoize(_getBackendApi);
+const getReadImpl = memoize(_getReadImpl);
 const getPosixApi = memoize(_getPosixApi);
 const getDarwinApi = memoize(_getDarwinApi);
 
@@ -122,6 +128,10 @@ export class TraceBuffer {
         return JSON.stringify({ pid, regionBase, regionSize });
     }
 
+    get overrun(): OverrunPolicy {
+        return OVERRUN_POLICIES[this.regionBase.add(BUFFER_OFFSET_OVERRUN).readU32()];
+    }
+
     constructor(
         public regionBase: NativePointer,
         public regionSize: number,
@@ -130,12 +140,18 @@ export class TraceBuffer {
     }
 
     static create(config: TraceBufferConfig = {}): TraceBuffer {
-        const stateSize = 4 * POINTER_SIZE;
         const capacity = roundUpToWordSize(config.capacity ?? 32 * 1024 * 1024);
-        const regionSize = roundUpToPageSize(stateSize + capacity);
+        const eventCapacity = roundUpToWordSize(config.eventCapacity ?? capacity);
+        const overrun = config.overrun ?? "drop-newest";
+        if (capacity < MIN_CAPACITY || eventCapacity < MIN_CAPACITY) {
+            throw new Error(`capacity and eventCapacity must be at least ${MIN_CAPACITY} bytes`);
+        }
+        const regionSize = roundUpToPageSize(BUFFER_HEADER_SIZE + capacity + eventCapacity);
 
         const nativeBuffer = allocateRegion(regionSize);
-        nativeBuffer.add(BUFFER_OFFSET_CAPACITY).writePointer(ptr(capacity));
+        nativeBuffer.add(BUFFER_OFFSET_CAPACITY).writeU64(capacity);
+        nativeBuffer.add(BUFFER_OFFSET_EVENT_CAPACITY).writeU64(eventCapacity);
+        nativeBuffer.add(BUFFER_OFFSET_OVERRUN).writeU32(OVERRUN_POLICIES.indexOf(overrun));
 
         const api = getBackendApi();
         const region = api.itrace_region_new(nativeBuffer, regionSize);
@@ -187,45 +203,72 @@ export class TraceBuffer {
 
 export interface TraceBufferConfig {
     /**
-     * Buffer capacity, in bytes.
+     * Capacity of the record ring, in bytes. At least 64 KiB.
      */
     capacity?: number;
+
+    /**
+     * Capacity of the event ring, in bytes. At least 64 KiB. Defaults to the
+     * capacity.
+     */
+    eventCapacity?: number;
+
+    /**
+     * What gives way when a record does not fit: the record being written
+     * (`drop-newest`, the default), or as many of the oldest unread records as
+     * it takes (`drop-oldest`).
+     */
+    overrun?: OverrunPolicy;
 }
 
+export type OverrunPolicy = "drop-newest" | "drop-oldest";
+
 export class TraceBufferReader {
-    #chunkBuf: NativePointer;
+    #chunk: NativePointer;
+    #records: NativePointer;
     #chunkSize: number;
 
     #emptyBuffer = new ArrayBuffer(0);
 
-    #lost: NativePointer;
-
+    /**
+     * Number of records dropped or discarded before they could be read.
+     */
     get lost(): number {
-        return this.#lost.readU64().toNumber();
+        return this.buffer.regionBase.add(BUFFER_OFFSET_LOST).readU64().toNumber();
+    }
+
+    /**
+     * Number of events waiting in the writer's memory for room in the event
+     * ring.
+     */
+    get eventsWaiting(): number {
+        return this.buffer.regionBase.add(BUFFER_OFFSET_EVENTS_WAITING).readU64().toNumber();
     }
 
     constructor(
             public buffer: TraceBuffer,
             config: TraceBufferReaderConfig = {}) {
         const chunkSize = config.chunkSize ?? 4 * 1024 * 1024;
-        this.#chunkBuf = Memory.alloc(chunkSize);
+        if (chunkSize < MIN_CAPACITY) {
+            throw new Error(`chunkSize must be at least ${MIN_CAPACITY} bytes`);
+        }
+        this.#chunk = Memory.alloc(chunkSize);
+        this.#records = Memory.alloc(chunkSize);
         this.#chunkSize = chunkSize;
-
-        this.#lost = buffer.regionBase.add(BUFFER_OFFSET_LOST);
     }
 
     read(): ArrayBuffer {
-        const n = _bufferRead(this.buffer.regionBase, this.#chunkBuf, this.#chunkSize);
+        const n = getReadImpl()(this.buffer.regionBase, this.#chunk, this.#chunkSize, this.#records) as number;
         if (n === 0) {
             return this.#emptyBuffer;
         }
-        return this.#chunkBuf.readByteArray(n)!;
+        return this.#chunk.readByteArray(n)!;
     }
 }
 
 export interface TraceBufferReaderConfig {
     /**
-     * Maximum number of bytes per read.
+     * Maximum number of bytes per read. At least 64 KiB.
      */
     chunkSize?: number;
 }
@@ -276,140 +319,10 @@ function _getBackendApi(): BackendApi {
     } as BackendApi;
 }
 
-function makeBufferReadImpl() {
-    if (Process.arch === "x64") {
-        return makeX64BufferReadImpl();
-    } else if (Process.arch === "arm64") {
-        return makeArm64BufferReadImpl();
-    }
-    throw new Error(`Unsupported architecture: ${Process.arch}`);
-}
-
-function makeX64BufferReadImpl() {
-    const cm = new CModule(`
-#include <string.h>
-
-typedef struct {
-  unsigned long long head;
-  unsigned long long tail;
-  unsigned long long lost;
-  unsigned long long capacity;
-  unsigned char data[];
-} ITraceBuffer;
-
-unsigned int
-buffer_read (ITraceBuffer * self,
-             void * data,
-             unsigned int max_size)
-{
-  unsigned long long head = self->head;
-  unsigned long long tail = *(volatile unsigned long long *) &self->tail;
-
-  if (tail == head)
-    return 0;
-
-  unsigned long long available = (tail > head)
-      ? tail - head
-      : (self->capacity - head) + tail;
-  unsigned long long n = (available < max_size) ? available : max_size;
-
-  if (tail > head)
-  {
-    memcpy (data, self->data + head, (unsigned long long) n);
-  }
-  else
-  {
-    unsigned long long first = self->capacity - head;
-    if (first > n)
-      first = n;
-    memcpy (data, self->data + head, (unsigned long long) first);
-    if (n > first)
-      memcpy ((unsigned char *) data + first, self->data, (unsigned long long) (n - first));
-  }
-
-  unsigned long long new_head = (head + n) % self->capacity;
-  *(volatile unsigned long long *) &self->head = new_head;
-
-  return (unsigned int) n;
-}
-`);
-
-    const read = new NativeFunction(cm.buffer_read, "uint", ["pointer", "pointer", "uint"], { exceptions: "propagate" });
+function _getReadImpl(): NativeFunction<number | UInt64, [NativePointerValue, NativePointerValue, number, NativePointerValue]> {
+    const cm = new CModule(reader.code);
+    const read = new NativeFunction(cm.itrace_buffer_read, "size_t", ["pointer", "pointer", "size_t", "pointer"], nativeOpts);
     Object.defineProperty(read, "$cm", { value: cm });
-    return read;
-}
-
-function makeArm64BufferReadImpl() {
-    const machineCodeTemplate = [
-        0xf8, 0x5f, 0xbc, 0xa9, /* stp x24, x23, [sp, -0x40]! */
-        0xf6, 0x57, 0x01, 0xa9, /* stp x22, x21, [sp, 0x10]   */
-        0xf4, 0x4f, 0x02, 0xa9, /* stp x20, x19, [sp, 0x20]   */
-        0xfd, 0x7b, 0x03, 0xa9, /* stp x29, x30, [sp, 0x30]   */
-        0xfd, 0xc3, 0x00, 0x91, /* add x29, sp, 0x30          */
-        0x18, 0x00, 0x40, 0xf9, /* ldr x24, [x0]              */
-        0x08, 0x20, 0x00, 0x91, /* add x8, x0, 8              */
-        0x08, 0xfd, 0xdf, 0xc8, /* ldar x8, [x8]              */
-        0x08, 0x01, 0x18, 0xeb, /* subs x8, x8, x24           */
-        0x61, 0x00, 0x00, 0x54, /* b.ne not_empty             */
-        0x14, 0x00, 0x80, 0xd2, /* mov x20, 0                 */
-        0x22, 0x00, 0x00, 0x14, /* b beach                    */
-        /* not_empty:                                         */
-        0xf5, 0x03, 0x01, 0xaa, /* mov x21, x1                */
-        0xf3, 0x03, 0x00, 0xaa, /* mov x19, x0                */
-        0x09, 0x01, 0x00, 0x54, /* b.ls copy_with_wrap        */
-        0x1f, 0x01, 0x02, 0xeb, /* cmp x8, x2                 */
-        0x14, 0x31, 0x82, 0x9a, /* csel x20, x8, x2, lo       */
-        0x68, 0x02, 0x18, 0x8b, /* add x8, x19, x24           */
-        0x01, 0x81, 0x00, 0x91, /* add x1, x8, 0x20           */
-        0xe0, 0x03, 0x15, 0xaa, /* mov x0, x21                */
-        0xe2, 0x03, 0x14, 0xaa, /* mov x2, x20                */
-        0x11, 0x00, 0x00, 0x14, /* b do_memcpy                */
-        /* copy_with_wrap:                                    */
-        0x69, 0x0e, 0x40, 0xf9, /* ldr x9, [x19, 0x18]        */
-        0x08, 0x01, 0x09, 0x8b, /* add x8, x8, x9             */
-        0x1f, 0x01, 0x02, 0xeb, /* cmp x8, x2                 */
-        0x14, 0x31, 0x82, 0x9a, /* csel x20, x8, x2, lo       */
-        0x36, 0x01, 0x18, 0xcb, /* sub x22, x9, x24           */
-        0xdf, 0x02, 0x14, 0xeb, /* cmp x22, x20               */
-        0x96, 0x22, 0x96, 0x9a, /* csel x22, x20, x22, hs     */
-        0x77, 0x82, 0x00, 0x91, /* add x23, x19, 0x20         */
-        0xe1, 0x02, 0x18, 0x8b, /* add x1, x23, x24           */
-        0xe0, 0x03, 0x15, 0xaa, /* mov x0, x21                */
-        0xe2, 0x03, 0x16, 0xaa, /* mov x2, x22                */
-        0x7e, 0x02, 0x00, 0x58, /* ldr x30, =memcpy_address   */
-        0xc0, 0x03, 0x3f, 0xd6, /* blr x30                    */
-        0xa0, 0x02, 0x16, 0x8b, /* add x0, x21, x22           */
-        0x82, 0x02, 0x16, 0xcb, /* sub x2, x20, x22           */
-        0xe1, 0x03, 0x17, 0xaa, /* mov x1, x23                */
-        /* do_memcpy:                                         */
-        0xde, 0x01, 0x00, 0x58, /* ldr x30, =memcpy_address   */
-        0xc0, 0x03, 0x3f, 0xd6, /* blr x30                    */
-        0x88, 0x02, 0x18, 0x8b, /* add x8, x20, x24           */
-        0x69, 0x0e, 0x40, 0xf9, /* ldr x9, [x19, 0x18]        */
-        0x0a, 0x09, 0xc9, 0x9a, /* udiv x10, x8, x9           */
-        0x48, 0xa1, 0x09, 0x9b, /* msub x8, x10, x9, x8       */
-        0x68, 0xfe, 0x9f, 0xc8, /* stlr x8, [x19]             */
-        /* beach:                                             */
-        0xe0, 0x03, 0x14, 0xaa, /* mov x0, x20                */
-        0xfd, 0x7b, 0x43, 0xa9, /* ldp x29, x30, [sp, 0x30]   */
-        0xf4, 0x4f, 0x42, 0xa9, /* ldp x20, x19, [sp, 0x20]   */
-        0xf6, 0x57, 0x41, 0xa9, /* ldp x22, x21, [sp, 0x10]   */
-        0xf8, 0x5f, 0xc4, 0xa8, /* ldp x24, x23, [sp], 0x40   */
-        0xc0, 0x03, 0x5f, 0xd6, /* ret                        */
-        0x00, 0x00, 0x00, 0x00, /* <alignment padding>        */
-        /* memcpy_address:                                    */
-        0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xff,
-    ];
-
-    const code = Memory.alloc(Process.pageSize);
-
-    Memory.patchCode(code, machineCodeTemplate.length, codeBuf => {
-        codeBuf.writeByteArray(machineCodeTemplate);
-        codeBuf.add(machineCodeTemplate.length - POINTER_SIZE).writePointer(Module.getGlobalExportByName("memcpy").strip());
-    });
-
-    const read = new NativeFunction(code.sign(), "uint", ["pointer", "pointer", "uint"], { exceptions: "propagate" });
-    Object.defineProperty(read, "$code", { value: code });
     return read;
 }
 

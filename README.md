@@ -56,28 +56,102 @@ together with Frida.
 ## Buffer format
 
 All data — both trace records and metadata events — is delivered
-through the ringbuffer. This means the buffer can be drained
+through the buffer. This means the buffer can be drained
 out-of-process (e.g. via shared memory on Darwin), and no data is
 lost if the target crashes.
 
-### Ringbuffer layout
+The buffer holds two rings: one for trace records, and one for events.
+`TraceBufferReader.read()` merges them back into a single stream, in the
+order they were written, so a compile event always comes before the
+records it describes. The stream is a sequence of whole items, trace
+records and events, each a multiple of 8 bytes, and every chunk returned
+starts and ends on an item boundary.
+
+### Overrun
+
+What happens when a record does not fit is chosen when the buffer is
+created:
+
+```js
+const buffer = TraceBuffer.create({
+    capacity: 32 * 1024 * 1024,
+    eventCapacity: 32 * 1024 * 1024,
+    overrun: "drop-oldest",
+});
+```
+
+- `drop-newest` (the default) drops the record being written.
+- `drop-oldest` discards as many of the oldest unread records as it takes,
+  so the ring always holds the newest ones. That is what to read after the
+  target has crashed, and it allows a flight recorder with no reader at
+  all: read the buffer once, after the fact.
+
+Either way, `lost` counts the records that never reach a reader. A reader
+that copies records the writer is discarding at the same time notices,
+and leaves them out; with `drop-oldest`, a reader that cannot keep up with
+the writer gets fewer records, never damaged ones.
+
+Events are never discarded, since a lost compile event would leave every
+later record of its block undecodable. They have a ring of their own, which
+nothing but a reader frees. When an event does not fit, it waits in the
+writer's memory, with those that follow it, until a later event finds room;
+`eventsWaiting` counts them. A flight recorder must therefore have room for
+every event of the run: compile events take some 200 bytes per block, and
+starting an app compiles some hundred thousand blocks.
+
+### Region layout
 
 ```
-offset 0:   uint64  head        (read cursor, owned by consumer)
-offset 8:   uint64  tail        (write cursor, owned by producer)
-offset 16:  uint64  lost        (records dropped due to full buffer)
-offset 24:  uint64  capacity    (a multiple of 8)
-offset 32:  uint8[] data
+offset 0:    uint64  tail            (record write position, owned by the writer)
+offset 8:    uint64  oldest          (oldest record kept, owned by the writer)
+offset 16:   uint64  lost            (records dropped or discarded)
+offset 24:   uint64  event_tail      (event write position, owned by the writer)
+offset 32:   uint64  events_waiting  (events waiting for room)
+offset 40:   uint64  capacity        (of the record ring, a multiple of 8)
+offset 48:   uint64  event_capacity  (of the event ring, a multiple of 8)
+offset 56:   uint32  overrun         (0 = drop-newest, 1 = drop-oldest)
+offset 60:   uint32  reserved
+offset 64:   uint64  head            (record read position, owned by the reader)
+offset 72:   uint64  event_head      (event read position, owned by the reader)
+offset 80:   uint64  reserved[6]
+offset 128:  uint8   records[capacity]
+             uint8   events[event_capacity]
 ```
 
-Every record and event occupies a multiple of 8 bytes, so positions in
-the ring are always 8-aligned.
+Positions count bytes from the start and never wrap; an item at position
+`p` is found at offset `p % capacity` of its ring, and may continue at the
+start of the ring. Each field has a single owner, so neither side needs
+more than loads and stores.
+
+Unread records lie between `max(head, oldest)` and `tail`. With
+`drop-oldest`, the writer moves `oldest` past whole records before it
+overwrites them. A reader copies the records, then checks `oldest` again
+and drops those it has passed; after storing the new `head`, it checks
+once more, so that records the writer discarded while `head` was being
+moved are not delivered as well as counted in `lost`.
+
+Each item in the event ring is the event preceded by a `uint64` holding
+the record ring's `tail` when it was written. The event belongs before the
+first record at or after that position, which is how the reader merges
+the two.
 
 ### Trace records
 
-Written at the end of each executed basic block. The first 8 bytes
-are a header word holding the record's total size in the top 16 bits
-and the low 48 bits of the block's virtual address:
+The first 8 bytes of every record are a header word holding the record's
+total size in the top 16 bits and a 48-bit value in the rest. The size is a
+multiple of 8, so its low 3 bits are free: they hold the record's kind.
+
+```
+size = (header >> 48) & 0xfff8
+kind = (header >> 48) & 7
+```
+
+A reader steps over a record of a kind it does not know by its size.
+
+#### block (kind=0)
+
+Written at the end of each executed basic block. The 48-bit value is the
+low 48 bits of the block's virtual address:
 
 ```
 uint64_t header                 (record_size << 48 | (block_address & 0xffffffffffff))
@@ -89,13 +163,9 @@ top bits of kernel addresses too: `(int64_t) (header << 16) >> 16`.
 
 The size equals the `record_size` field of the block's compile event
 and is never zero, so the header is never zero either. A reader can use
-it to step over a record of a block it has not been told about yet.
-
-A record is only written while that leaves 64 KiB free, which is kept
-for events. When there is not enough room, the record is dropped and
-counted in `lost`. Compile events are not dropped: one that does not
-fit even so is held back and written before the next event, once there
-is room. Records of its block can be decoded from then on.
+it to step over a record of a block it has not been told about yet, which
+happens to the records written while the block's compile event waits for
+room.
 
 ### Events
 
@@ -189,7 +259,7 @@ Payload is the raw message bytes; length equals `payload_size`.
 
 ## Out-of-process reading
 
-The ringbuffer can be read from another process using
+The buffer can be read from another process using
 `TraceBuffer.open()`, which remaps the buffer's memory via Mach VM
 APIs (Darwin only for now):
 

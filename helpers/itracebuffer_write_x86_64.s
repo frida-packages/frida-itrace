@@ -1,131 +1,124 @@
 .intel_syntax noprefix
 .text
 
-# Hand-crafted x86_64 buffer write, derived from the compiler output of
-# itracebuffer.c's itrace_buffer_write(). Rewritten so that no CPU flags
-# or general-purpose registers are clobbered. All temporaries are saved to
-# and restored from session->stack[], using only MOV (which never touches
-# RFLAGS). Flags are captured with LAHF+SETO and restored with ADD+SAHF.
+# Hand-written x86_64 record write, following itrace_buffer_write() in
+# itracebuffer.c. Called with CALL from Stalker-generated code, which has
+# saved rax and skipped the red zone, so it preserves every other register
+# and the flags. Flags are captured with LAHF+SETO and restored with
+# ADD+SAHF, as PUSHFQ/POPFQ are slow.
 #
-# r15 = session pointer (SCRATCH_REG_TOP).
-# Called via CALL; red zone skipped by caller.
+# r15 = session
 #
-# Session struct offsets (x86_64, saved_regs[2], scratch_regs[4]):
-#   buffer:       0x08
-#   pending_size: 0x10
-#   stack[0]:     0x28
-#   log_buf:      0x248
+# Session offsets:
+#   buffer:       0x00
+#   pending_size: 0x08
+#   spill:        0x28
+#   log_buf:      0x70
+#
+# Buffer offsets:
+#   tail:     0x00
+#   oldest:   0x08
+#   lost:     0x10
+#   capacity: 0x28
+#   overrun:  0x38
+#   head:     0x40
+#   data:     0x80
 
 _itrace_buffer_write:
-  mov [r15 + 0x28], rax                # stack[0]
-  mov [r15 + 0x30], rcx                # stack[1]
-  mov [r15 + 0x38], rdx                # stack[2]
-  mov [r15 + 0x40], rsi                # stack[3]
-  mov [r15 + 0x48], rdi                # stack[4]
-  mov [r15 + 0x50], r8                 # stack[5]
-  mov [r15 + 0x58], r9                 # stack[6]
-  mov [r15 + 0x60], r10                # stack[7]
-  mov [r15 + 0x68], r11                # stack[8]
+  mov [r15 + 0x28], rcx
+  mov [r15 + 0x30], rdx
+  mov [r15 + 0x38], rsi
+  mov [r15 + 0x40], rdi
+  mov [r15 + 0x48], r8
+  mov [r15 + 0x50], r9
+  mov [r15 + 0x58], r10
+  mov [r15 + 0x60], r11
 
   lahf
   seto al
-  mov [r15 + 0x70], rax                # stack[9] = flags
+  mov [r15 + 0x68], rax
 
-  mov rdi, [r15 + 0x08]                # rdi = session->buffer
-  lea rsi, [r15 + 0x248]               # rsi = session->log_buf
-  mov rcx, [r15 + 0x10]                # rcx = session->pending_size
-
-  mov r10, [rdi + 0x08]                # r10 = current_tail (relaxed)
-  mov r8, [rdi + 0x18]                 # r8 = capacity
-  mov rax, [rdi]                       # rax = current_head (acquire — x86 TSO)
-  cmp r10, rax                         # itracebuffer.c:39
-  je .Lempty
-  cmp rax, r10                         # itracebuffer.c:41
-  jb .Lhead_before_tail
-  sub rax, 1                           # itracebuffer.c:44  headroom = head - tail - 1
-  sub rax, r10
-  jmp .Lcheck_headroom
-.Lempty:
-  mov rax, r8                          # itracebuffer.c:40  headroom = capacity - 1
-  sub rax, 1
-  jmp .Lcheck_headroom
-.Lhead_before_tail:
-  mov rdx, [rdi + 0x18]                # itracebuffer.c:42  headroom = cap + head - tail - 1
-  lea rax, [rax + rdx - 1]
-  sub rax, r10
-.Lcheck_headroom:
-  cmp rax, rcx                         # itracebuffer.c:45  if (headroom < size)
-  jb .Llost
-
-  lea rax, [r10 + rcx]                 # itracebuffer.c:102 next_tail = (tail+size) % cap
-  xor edx, edx
-  div r8                               # rdx = next_tail
-  cmp r10, rdx                         # itracebuffer.c:51  if (next_tail > current_tail)
-  jae .Lcopy_with_wrap
-
-  mov r11, rcx                         # itracebuffer.c:53  straight memcpy
-  shr r11, 3
-  je .Lstore_tail
-  xor eax, eax
-  lea r8, [rdi + r10]
-.Lstraight_loop:
-  mov r9, [rsi + rax*8]
-  mov [r8 + rax*8 + 0x20], r9
-  add rax, 1
-  cmp rax, r11
-  jne .Lstraight_loop
-  jmp .Lstore_tail
-
-.Lcopy_with_wrap:
-  mov r11, [rdi + 0x18]                # itracebuffer.c:57  first_chunk = cap - tail
-  sub r11, r10
-
-  mov rax, r11                         # itracebuffer.c:58  memcpy part 1
-  shr rax, 3
-  je .Lwrap_second_part
-  xor r9d, r9d
-  lea r8, [rdi + r10]
-.Lwrap_first_loop:
-  mov rcx, [rsi + r9*8]
-  mov [r8 + r9*8 + 0x20], rcx
-  add r9, 1
-  cmp r9, rax
-  jne .Lwrap_first_loop
-
-.Lwrap_second_part:
-  mov rcx, [r15 + 0x10]                # itracebuffer.c:59  memcpy part 2
-  sub rcx, r11                         # size - first_chunk
-  shr rcx, 3
-  je .Lstore_tail
-  xor eax, eax
-  lea r8, [rsi + r11]
-.Lwrap_second_loop:
-  mov r9, [r8 + rax*8]
-  mov [rdi + rax*8 + 0x20], r9
-  add rax, 1
-  cmp rax, rcx
-  jne .Lwrap_second_loop
-
-.Lstore_tail:
-  mov [rdi + 0x08], rdx                # itracebuffer.c:62  store-release (x86 TSO)
+  mov rdi, [r15]                       # buffer
+  mov rcx, [r15 + 0x08]                # size
+  mov rsi, [rdi]                       # tail
+  mov r8, [rdi + 0x28]                 # capacity
+  mov r9, [rdi + 0x40]                 # head
+  lea r10, [rsi + rcx]                 # new tail
+  cmp dword ptr [rdi + 0x38], 0
+  jne .Ldrop_oldest
+  mov rax, r10
+  sub rax, r9
+  cmp rax, r8
+  jbe .Lcopy
+  add qword ptr [rdi + 0x10], 1        # lost++
   jmp .Lbeach
 
-.Llost:
-  lock add qword ptr [rdi + 0x10], 1   # itracebuffer.c:47  self->lost++
+.Ldrop_oldest:
+  mov rax, [rdi + 0x08]                # oldest
+  cmp rax, r9
+  cmova r9, rax                        # base = max (oldest, head)
+.Lmake_room:
+  mov rax, r10
+  sub rax, r9
+  cmp rax, r8
+  jbe .Lroom_made
+  mov rax, r9
+  xor edx, edx
+  div r8
+  mov rax, [rdi + rdx + 0x80]          # header of the oldest record
+  shr rax, 48
+  and eax, 0xfff8                      # its size
+  add r9, rax
+  add qword ptr [rdi + 0x10], 1        # lost++
+  jmp .Lmake_room
+.Lroom_made:
+  mov [rdi + 0x08], r9                 # oldest = base
+
+.Lcopy:
+  mov rax, rsi
+  xor edx, edx
+  div r8                               # tail % capacity
+  lea r9, [r15 + 0x70]                 # log_buf
+  mov rax, r8
+  sub rax, rdx
+  cmp rcx, rax
+  cmovb rax, rcx                       # first part
+  lea rdx, [rdi + rdx + 0x80]
+  sub rcx, rax
+.Lcopy_first:
+  test rax, rax
+  jz .Lcopy_second
+  mov r11, [r9]
+  mov [rdx], r11
+  add r9, 8
+  add rdx, 8
+  sub rax, 8
+  jmp .Lcopy_first
+.Lcopy_second:
+  lea rdx, [rdi + 0x80]
+.Lcopy_second_loop:
+  test rcx, rcx
+  jz .Lpublish
+  mov r11, [r9]
+  mov [rdx], r11
+  add r9, 8
+  add rdx, 8
+  sub rcx, 8
+  jmp .Lcopy_second_loop
+.Lpublish:
+  mov [rdi], r10                       # tail = new tail
 
 .Lbeach:
-  mov rax, [r15 + 0x70]                # restore flags
-  add al, 0x7f                         # restore OF
-  sahf                                 # restore SF, ZF, AF, PF, CF
+  mov rax, [r15 + 0x68]
+  add al, 0x7f
+  sahf
 
-  mov r11, [r15 + 0x68]
-  mov r10, [r15 + 0x60]
-  mov r9, [r15 + 0x58]
-  mov r8, [r15 + 0x50]
-  mov rdi, [r15 + 0x48]
-  mov rsi, [r15 + 0x40]
-  mov rdx, [r15 + 0x38]
-  mov rcx, [r15 + 0x30]
-  mov rax, [r15 + 0x28]
-
+  mov r11, [r15 + 0x60]
+  mov r10, [r15 + 0x58]
+  mov r9, [r15 + 0x50]
+  mov r8, [r15 + 0x48]
+  mov rdi, [r15 + 0x40]
+  mov rsi, [r15 + 0x38]
+  mov rdx, [r15 + 0x30]
+  mov rcx, [r15 + 0x28]
   ret

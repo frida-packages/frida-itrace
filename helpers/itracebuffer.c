@@ -1,28 +1,35 @@
-/*
- * Based on https://www.codeproject.com/Articles/43510/Lock-Free-Single-Producer-Single-Consumer-Circular
- */
-
 #include <stdatomic.h>
-#include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
 
-#ifndef MIN
-# define MIN(a, b) (((a) < (b)) ? (a) : (b))
-#endif
+#define ITRACE_RECORD_SIZE_SHIFT 48
+#define ITRACE_RECORD_SIZE_MASK 0xfff8
 
 typedef struct _ITraceBuffer ITraceBuffer;
+typedef enum _ITraceOverrun ITraceOverrun;
+
+enum _ITraceOverrun
+{
+  ITRACE_OVERRUN_DROP_NEWEST,
+  ITRACE_OVERRUN_DROP_OLDEST,
+};
 
 struct _ITraceBuffer
 {
-  _Atomic size_t head;
-  _Atomic size_t tail;
-  _Atomic size_t lost;
-  size_t capacity;
-  uint8_t data[1024];
+  _Atomic uint64_t tail;
+  _Atomic uint64_t oldest;
+  uint64_t lost;
+  uint64_t event_tail;
+  uint64_t events_waiting;
+  uint64_t capacity;
+  uint64_t event_capacity;
+  uint32_t overrun;
+  uint32_t reserved0;
+  _Atomic uint64_t head;
+  uint64_t event_head;
+  uint64_t reserved[6];
+  uint8_t data[];
 };
 
-static size_t itrace_buffer_increment (const ITraceBuffer * self, size_t cursor, size_t amount);
 static void itrace_memcpy (void * dst, const void * src, size_t n);
 
 void
@@ -30,76 +37,46 @@ itrace_buffer_write (ITraceBuffer * self,
                      const void * data,
                      size_t size)
 {
-  const size_t current_tail = atomic_load_explicit (&self->tail, memory_order_relaxed);
-  const size_t next_tail = itrace_buffer_increment (self, current_tail, size);
+  const uint64_t tail = atomic_load_explicit (&self->tail, memory_order_relaxed);
+  const uint64_t head = atomic_load_explicit (&self->head, memory_order_acquire);
+  const uint64_t capacity = self->capacity;
+  const uint64_t new_tail = tail + size;
 
-  const size_t current_head = atomic_load_explicit (&self->head, memory_order_acquire);
-
-  size_t headroom;
-  if (current_tail == current_head)
-    headroom = self->capacity - 1;
-  else if (current_tail > current_head)
-    headroom = (self->capacity - current_tail) + current_head - 1;
-  else
-    headroom = current_head - current_tail - 1;
-  if (headroom < size)
+  if (self->overrun == ITRACE_OVERRUN_DROP_NEWEST)
   {
-    self->lost++;
-    return;
-  }
-
-  if (next_tail > current_tail)
-  {
-    itrace_memcpy (self->data + current_tail, data, size);
+    if (new_tail - head > capacity)
+    {
+      self->lost++;
+      return;
+    }
   }
   else
   {
-    const size_t first_chunk_size = self->capacity - current_tail;
-    itrace_memcpy (self->data + current_tail, data, first_chunk_size);
-    itrace_memcpy (self->data, data + first_chunk_size, size - first_chunk_size);
+    uint64_t oldest = atomic_load_explicit (&self->oldest, memory_order_relaxed);
+    uint64_t base = (oldest > head) ? oldest : head;
+    uint64_t num_discarded = 0;
+
+    while (new_tail - base > capacity)
+    {
+      uint64_t header = *(const uint64_t *) (self->data + base % capacity);
+      base += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
+      num_discarded++;
+    }
+
+    if (num_discarded != 0)
+    {
+      self->lost += num_discarded;
+      atomic_store_explicit (&self->oldest, base, memory_order_relaxed);
+      atomic_thread_fence (memory_order_seq_cst);
+    }
   }
 
-  atomic_store_explicit (&self->tail, next_tail, memory_order_release);
-}
+  const uint64_t offset = tail % capacity;
+  const uint64_t first_part = (size < capacity - offset) ? size : capacity - offset;
+  itrace_memcpy (self->data + offset, data, first_part);
+  itrace_memcpy (self->data, (const uint8_t *) data + first_part, size - first_part);
 
-size_t
-itrace_buffer_read (ITraceBuffer * self,
-                    void * data,
-                    size_t size)
-{
-  const size_t current_head = atomic_load_explicit (&self->head, memory_order_relaxed);
-  const size_t current_tail = atomic_load_explicit (&self->tail, memory_order_acquire);
-
-  if (current_tail == current_head)
-    return 0;
-
-  size_t available = (current_tail > current_head)
-      ? current_tail - current_head
-      : (self->capacity - current_head) + current_tail;
-
-  size_t n = MIN (available, size);
-  if (current_tail > current_head)
-  {
-    itrace_memcpy (data, self->data + current_head, n);
-  }
-  else
-  {
-    const size_t first_chunk_size = MIN (self->capacity - current_head, n);
-    itrace_memcpy (data, self->data + current_head, first_chunk_size);
-    itrace_memcpy (data + first_chunk_size, self->data, n - first_chunk_size);
-  }
-
-  atomic_store_explicit (&self->head, itrace_buffer_increment (self, current_head, n), memory_order_release);
-
-  return n;
-}
-
-static size_t
-itrace_buffer_increment (const ITraceBuffer * self,
-                         size_t cursor,
-                         size_t amount)
-{
-  return (cursor + amount) % self->capacity;
+  atomic_store_explicit (&self->tail, new_tail, memory_order_release);
 }
 
 static void

@@ -37,14 +37,16 @@ Three layers, top to bottom:
    buffer-write code. Session state machine:
    `CREATED → STARTING → STARTED → ENDED`.
 
-3. **Lock-free ringbuffer** (`helpers/`) — Single-producer
-   single-consumer ringbuffer. `itracebuffer.c` is the reference C
-   implementation, compiled to a .dylib. `itracebuffer_read.s` and
-   `itracebuffer_write.s` are hand-crafted ARM64 assembly derived by
-   disassembling the C output and then manually rewriting it to avoid
-   clobbering CPU flags and registers. This allows the code to be
-   inlined directly from Stalker-generated blocks without the full
-   save/restore cost that the C ABI would require.
+3. **Lock-free buffer** (`helpers/`, `lib/reader.ts`) — Single-producer
+   single-consumer rings, one for trace records and one for events.
+   `helpers/itracebuffer.c` is the reference C implementation of the
+   record write, and `itracebuffer_write_*.s` are hand-crafted ARM64
+   and x86_64 assembly derived from it, written to avoid clobbering
+   CPU flags and registers. This allows the code to be inlined directly
+   from Stalker-generated blocks without the full save/restore cost
+   that the C ABI would require. Events are written from C, under a
+   lock, and `lib/reader.ts` is the reader, compiled via `CModule`,
+   which merges the two rings back into one stream.
 
 Key patterns:
 - Frida APIs: `Stalker` for instruction-level hooking, `Interceptor`
