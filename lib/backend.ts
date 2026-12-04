@@ -11,6 +11,8 @@ export const code = `#line 2 "backend.ts"
 # define SESSION_BASE_REG X86_REG_R15
 # define SESSION_BASE_GUM_REG GUM_X86_R15
 
+typedef GumX86Writer ITraceWriter;
+
 /* x86_64 TSO makes a compiler barrier sufficient */
 # define memory_barrier() __asm__ volatile ("")
 
@@ -19,6 +21,8 @@ export const code = `#line 2 "backend.ts"
 # define RED_ZONE_SIZE 128
 
 # define SESSION_BASE_REG ARM64_REG_X28
+
+typedef GumArm64Writer ITraceWriter;
 
 /* dmb ish — full barrier, inner shareable domain */
 # define memory_barrier() __asm__ volatile (".int 0xd5033bbf")
@@ -48,6 +52,7 @@ export const code = `#line 2 "backend.ts"
 
 #define ITRACE_SAMPLE_HEADER_SIZE 24
 #define ITRACE_SAMPLE_MAX_SIZE 4096
+#define ITRACE_SAMPLE_MAX_CONDITIONS 4
 
 #if defined (HAVE_I386)
 # define ITRACE_FIRST_GPR_INDEX 1
@@ -72,6 +77,8 @@ typedef enum _ITraceProbeKind ITraceProbeKind;
 typedef enum _ITraceSampleSource ITraceSampleSource;
 typedef enum _ITraceSampleRead ITraceSampleRead;
 typedef enum _ITraceSampleStatus ITraceSampleStatus;
+typedef enum _ITraceSampleLength ITraceSampleLength;
+typedef struct _ITraceSampleCondition ITraceSampleCondition;
 typedef enum _ITraceBranchOutcome ITraceBranchOutcome;
 typedef enum _ITraceInstructionFate ITraceInstructionFate;
 typedef enum _ITraceScopeSelection ITraceScopeSelection;
@@ -170,12 +177,25 @@ enum _ITraceSampleRead
   ITRACE_SAMPLE_READ_CSTRING,
 };
 
+enum _ITraceSampleLength
+{
+  ITRACE_SAMPLE_LENGTH_FIXED,
+  ITRACE_SAMPLE_LENGTH_FROM_REGISTER,
+};
+
 enum _ITraceSampleStatus
 {
   ITRACE_SAMPLE_COMPLETE,
   ITRACE_SAMPLE_TRUNCATED,
   ITRACE_SAMPLE_FAULT,
   ITRACE_SAMPLE_POINTER_FAULT,
+};
+
+struct _ITraceSampleCondition
+{
+  guint32 reg_index;
+  guint32 reserved;
+  guint64 value;
 };
 
 struct _ITraceProbe
@@ -189,6 +209,11 @@ struct _ITraceProbe
   gint64 offset;
   ITraceSampleSource source;
   ITraceSampleRead read;
+  ITraceSampleLength length;
+  guint32 length_reg_index;
+  guint32 length_scale;
+  guint32 num_conditions;
+  ITraceSampleCondition conditions[ITRACE_SAMPLE_MAX_CONDITIONS];
   guint64 value;
   ITraceBranchOutcome outcome;
   ITraceCallout callout;
@@ -229,8 +254,9 @@ static void collect_probes (ITraceSession * session, GumAddress address, GArray 
 static ITraceInstructionFate put_patches (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes,
     guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static void on_patch_hit (GumCpuContext * cpu_context, gpointer user_data);
-static void put_samples (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes);
+static void put_samples (GumStalkerIterator * iterator, ITraceWriter * cw, ITraceSession * session, GArray * probes);
 static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
+static gsize sample_size (const ITraceProbe * probe, const guint64 * regs);
 static gsize read_sample_data (GumAddress address, gsize size, ITraceSampleRead read, guint8 * data, ITraceSampleStatus * status);
 static void free_probe (ITraceProbe * probe);
 static gboolean is_syscall (const cs_insn * insn);
@@ -243,11 +269,19 @@ static GumAddress branch_target (const cs_insn * insn);
 
 #if defined (HAVE_I386)
 
+static void put_conditional_sample (GumStalkerIterator * iterator, GumX86Writer * cw, ITraceProbe * site);
+static GumX86Reg pick_scratch_register (const ITraceProbe * site);
+static gboolean condition_uses_register (const ITraceProbe * site, GumX86Reg reg);
+static GumX86Reg register_from_index (guint32 index);
 static x86_reg register_to_full_size_register (x86_reg reg);
 static void contain_write_impl (void);
 
 #elif defined (HAVE_ARM64)
 
+static void put_conditional_sample (GumStalkerIterator * iterator, GumArm64Writer * cw, ITraceProbe * site);
+static arm64_reg pick_scratch_register (const ITraceProbe * site);
+static gboolean condition_uses_register (const ITraceProbe * site, arm64_reg reg);
+static arm64_reg register_from_index (guint32 index);
 static arm64_reg register_to_full_size_register (arm64_reg reg);
 static void contain_write_impl (void);
 static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize size, arm64_reg session_reg, gsize offset);
@@ -353,7 +387,12 @@ itrace_session_add_sample (ITraceSession * session,
                            gint64 offset,
                            ITraceSampleSource source,
                            ITraceSampleRead read,
-                           guint32 size)
+                           guint32 size,
+                           ITraceSampleLength length,
+                           guint32 length_reg_index,
+                           guint32 length_scale,
+                           const ITraceSampleCondition * conditions,
+                           guint32 num_conditions)
 {
   ITraceProbe probe = {
     .address = address,
@@ -363,20 +402,32 @@ itrace_session_add_sample (ITraceSession * session,
     .offset = offset,
     .source = source,
     .read = read,
+    .length = length,
+    .length_reg_index = length_reg_index,
+    .length_scale = length_scale,
+    .num_conditions = num_conditions,
   };
+  gsize conditions_size = num_conditions * sizeof (ITraceSampleCondition);
+  memcpy (probe.conditions, conditions, conditions_size);
 
   g_mutex_lock (&session->probe_lock);
   probe.id = session->next_probe_id++;
 
-  guint8 payload[32] = { 0, };
-  memcpy (payload, &address, 8);
-  memcpy (payload + 8, &probe.id, 4);
-  memcpy (payload + 12, &reg_index, 4);
-  memcpy (payload + 16, &offset, 8);
-  memcpy (payload + 24, &size, 4);
-  payload[28] = source;
-  payload[29] = read;
-  emit_event (session, ITRACE_EVENT_SAMPLE, payload, sizeof (payload));
+  guint8 * p = begin_event (session, ITRACE_EVENT_SAMPLE, 48 + conditions_size);
+  memset (p, 0, 48);
+  memcpy (p, &address, 8);
+  memcpy (p + 8, &probe.id, 4);
+  memcpy (p + 12, &reg_index, 4);
+  memcpy (p + 16, &offset, 8);
+  memcpy (p + 24, &size, 4);
+  p[28] = source;
+  p[29] = read;
+  p[31] = length;
+  memcpy (p + 32, &length_reg_index, 4);
+  memcpy (p + 36, &length_scale, 4);
+  memcpy (p + 40, &num_conditions, 4);
+  memcpy (p + 48, conditions, conditions_size);
+  end_event (session);
 
   g_array_append_val (session->probes, probe);
   g_mutex_unlock (&session->probe_lock);
@@ -531,7 +582,7 @@ transform (GumStalkerIterator * iterator,
 
     collect_probes (session, insn->address, probes);
     ITraceInstructionFate fate = put_patches (iterator, session, probes, insn->address - block_address, &log_buf_offset, writes);
-    put_samples (iterator, session, probes);
+    put_samples (iterator, cw, session, probes);
 
     gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && is_syscall (insn);
     gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
@@ -1072,9 +1123,12 @@ on_patch_hit (GumCpuContext * cpu_context,
 
 static void
 put_samples (GumStalkerIterator * iterator,
+             ITraceWriter * cw,
              ITraceSession * session,
              GArray * probes)
 {
+  gboolean user_data_reg_released = FALSE;
+
   for (guint i = 0; i != probes->len; i++)
   {
     const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
@@ -1083,7 +1137,19 @@ put_samples (GumStalkerIterator * iterator,
 
     ITraceProbe * site = g_memdup2 (probe, sizeof (ITraceProbe));
     site->session = session;
-    gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+
+    if (probe->num_conditions == 0)
+    {
+      gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+      continue;
+    }
+
+    if (!user_data_reg_released)
+    {
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      user_data_reg_released = TRUE;
+    }
+    put_conditional_sample (iterator, cw, site);
   }
 }
 
@@ -1108,7 +1174,8 @@ on_sample_hit (GumCpuContext * cpu_context,
   guint8 record[ITRACE_SAMPLE_HEADER_SIZE + ITRACE_SAMPLE_MAX_SIZE + 8];
   gsize length = 0;
   if (status == ITRACE_SAMPLE_COMPLETE)
-    length = read_sample_data (address, probe->size, probe->read, record + ITRACE_SAMPLE_HEADER_SIZE, &status);
+    length = read_sample_data (address, sample_size (probe, (const guint64 *) cpu_context), probe->read,
+        record + ITRACE_SAMPLE_HEADER_SIZE, &status);
 
   gsize size = ITRACE_SAMPLE_HEADER_SIZE + ((length + 7) & ~(gsize) 7);
   memset (record + ITRACE_SAMPLE_HEADER_SIZE + length, 0, size - ITRACE_SAMPLE_HEADER_SIZE - length);
@@ -1122,6 +1189,20 @@ on_sample_hit (GumCpuContext * cpu_context,
   memcpy (record + 20, &length_value, 4);
 
   write_record (probe->session->buffer, record, size);
+}
+
+static gsize
+sample_size (const ITraceProbe * probe,
+             const guint64 * regs)
+{
+  if (probe->length == ITRACE_SAMPLE_LENGTH_FIXED)
+    return probe->size;
+
+  guint64 count = regs[probe->length_reg_index];
+  if (count > probe->size / probe->length_scale)
+    return probe->size;
+
+  return count * probe->length_scale;
 }
 
 static gsize
@@ -1145,7 +1226,7 @@ read_sample_data (GumAddress address,
     }
   }
 
-  if (n == 0)
+  if (n == 0 && size != 0)
     *status = ITRACE_SAMPLE_FAULT;
   else if (n != size || read == ITRACE_SAMPLE_READ_CSTRING)
     *status = ITRACE_SAMPLE_TRUNCATED;
@@ -1273,6 +1354,76 @@ panic (ITraceSession * session,
 }
 
 #if defined (HAVE_I386)
+
+static void
+put_conditional_sample (GumStalkerIterator * iterator,
+                        GumX86Writer * cw,
+                        ITraceProbe * site)
+{
+  GumX86Reg scratch = pick_scratch_register (site);
+  gconstpointer mismatch = cw->code + 1;
+  gconstpointer done = cw->code + 2;
+
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, -RED_ZONE_SIZE);
+  gum_x86_writer_put_pushfx (cw);
+  gum_x86_writer_put_push_reg (cw, scratch);
+  for (guint32 i = 0; i != site->num_conditions; i++)
+  {
+    const ITraceSampleCondition * condition = &site->conditions[i];
+    gum_x86_writer_put_mov_reg_u64 (cw, scratch, condition->value);
+    gum_x86_writer_put_cmp_reg_reg (cw, register_from_index (condition->reg_index), scratch);
+    gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, mismatch, GUM_NO_HINT);
+  }
+
+  gum_x86_writer_put_pop_reg (cw, scratch);
+  gum_x86_writer_put_popfx (cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, RED_ZONE_SIZE);
+  gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+  gum_x86_writer_put_jmp_near_label (cw, done);
+
+  gum_x86_writer_put_label (cw, mismatch);
+  gum_x86_writer_put_pop_reg (cw, scratch);
+  gum_x86_writer_put_popfx (cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, RED_ZONE_SIZE);
+
+  gum_x86_writer_put_label (cw, done);
+}
+
+static GumX86Reg
+pick_scratch_register (const ITraceProbe * site)
+{
+  const GumX86Reg candidates[] = { GUM_X86_RAX, GUM_X86_RCX, GUM_X86_RDX, GUM_X86_RBX, GUM_X86_RSI };
+  guint i = 0;
+
+  while (condition_uses_register (site, candidates[i]))
+    i++;
+
+  return candidates[i];
+}
+
+static gboolean
+condition_uses_register (const ITraceProbe * site,
+                         GumX86Reg reg)
+{
+  for (guint32 i = 0; i != site->num_conditions; i++)
+  {
+    if (register_from_index (site->conditions[i].reg_index) == reg)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static GumX86Reg
+register_from_index (guint32 index)
+{
+  const GumX86Reg registers[] = {
+    GUM_X86_RIP, GUM_X86_R15, GUM_X86_R14, GUM_X86_R13, GUM_X86_R12, GUM_X86_R11, GUM_X86_R10, GUM_X86_R9, GUM_X86_R8,
+    GUM_X86_RDI, GUM_X86_RSI, GUM_X86_RBP, GUM_X86_RSP, GUM_X86_RBX, GUM_X86_RDX, GUM_X86_RCX, GUM_X86_RAX,
+  };
+
+  return registers[index];
+}
 
 static x86_reg
 register_to_full_size_register (x86_reg reg)
@@ -1426,6 +1577,69 @@ contain_write_impl (void)
 }
 
 #elif defined (HAVE_ARM64)
+
+static void
+put_conditional_sample (GumStalkerIterator * iterator,
+                        GumArm64Writer * cw,
+                        ITraceProbe * site)
+{
+  arm64_reg scratch = pick_scratch_register (site);
+  gconstpointer mismatch = cw->code + 1;
+  gconstpointer done = cw->code + 2;
+
+  gum_arm64_writer_put_str_reg_reg_offset_mode (cw, scratch, ARM64_REG_SP, -(16 + RED_ZONE_SIZE), GUM_INDEX_PRE_ADJUST);
+  for (guint32 i = 0; i != site->num_conditions; i++)
+  {
+    const ITraceSampleCondition * condition = &site->conditions[i];
+    gum_arm64_writer_put_ldr_reg_u64 (cw, scratch, condition->value);
+    gum_arm64_writer_put_sub_reg_reg_reg (cw, scratch, register_from_index (condition->reg_index), scratch);
+    gum_arm64_writer_put_cbnz_reg_label (cw, scratch, mismatch);
+  }
+
+  gum_arm64_writer_put_ldr_reg_reg_offset_mode (cw, scratch, ARM64_REG_SP, 16 + RED_ZONE_SIZE, GUM_INDEX_POST_ADJUST);
+  gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+  gum_arm64_writer_put_b_label (cw, done);
+
+  gum_arm64_writer_put_label (cw, mismatch);
+  gum_arm64_writer_put_ldr_reg_reg_offset_mode (cw, scratch, ARM64_REG_SP, 16 + RED_ZONE_SIZE, GUM_INDEX_POST_ADJUST);
+
+  gum_arm64_writer_put_label (cw, done);
+}
+
+static arm64_reg
+pick_scratch_register (const ITraceProbe * site)
+{
+  const arm64_reg candidates[] = { ARM64_REG_X16, ARM64_REG_X17, ARM64_REG_X15, ARM64_REG_X14, ARM64_REG_X13 };
+  guint i = 0;
+
+  while (condition_uses_register (site, candidates[i]))
+    i++;
+
+  return candidates[i];
+}
+
+static gboolean
+condition_uses_register (const ITraceProbe * site,
+                         arm64_reg reg)
+{
+  for (guint32 i = 0; i != site->num_conditions; i++)
+  {
+    if (register_from_index (site->conditions[i].reg_index) == reg)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static arm64_reg
+register_from_index (guint32 index)
+{
+  if (index == 32)
+    return ARM64_REG_FP;
+  if (index == 33)
+    return ARM64_REG_LR;
+  return ARM64_REG_X0 + (index - 3);
+}
 
 static arm64_reg
 register_to_full_size_register (arm64_reg reg)

@@ -109,6 +109,24 @@ at most `maxSize` bytes, without its terminator; either at most 4096. A read
 from memory that is not there never crashes the target: the record says how
 far it got.
 
+The length can come from a register as the instruction is about to execute,
+counting units of `scale` bytes (1 by default), of which at most `max` bytes
+are read: `size: { register: "x2", scale: 4, max: 256 }`.
+
+A sample can be made conditional on registers' values, which are checked
+inline, before the instruction, so a sample that does not apply costs about as
+much as nothing at all. With several conditions, all of them must hold; a
+sample takes up to four:
+
+```js
+session.addSample({
+    address: handler,
+    source: "x1",
+    read: { type: "cstring", maxSize: 256 },
+    when: [{ register: "x0", equals: 3 }, { register: "x2", equals: 0 }],
+});
+```
+
 Samples can be added and removed while the session is open. Stalker then
 compiles the blocks holding their addresses again.
 
@@ -143,10 +161,11 @@ the session is open.
 ## Compatibility
 
 Version 8 needs Frida 17.31.0 or later, whose Gum provides
-`gum_memory_read_into()` and `gum_stalker_iterator_put_chaining_jump()`, takes
-`exclude` in `Stalker.follow()`'s options, holds the `data` given to it until
-the followed thread has left the code compiled for it, and releases the
-callouts of a block that outgrew itself when it is compiled again.
+`gum_memory_read_into()`, `gum_stalker_iterator_put_chaining_jump()` and
+`gum_stalker_iterator_release_user_data_reg()`, takes `exclude` in
+`Stalker.follow()`'s options, holds the `data` given to it until the followed
+thread has left the code compiled for it, and releases the callouts of a block
+that outgrew itself when it is compiled again.
 
 Version 7 and later use Stalker's user data register, so they require a Frida
 build that provides `getUserDataReg()` on Stalker iterators. Tracers built
@@ -398,10 +417,19 @@ uint64_t address                (of the instruction)
 uint32_t sample_id
 uint32_t reg_index              (in the start event's register list)
 int64_t  offset
-uint32_t size                   (bytes, or the C string's maximum)
+uint32_t size                   (bytes, or the most read with a length from a register)
 uint8_t  source                 (0 = register + offset, 1 = pointer read from there)
 uint8_t  read                   (0 = bytes, 1 = C string)
-uint8_t  reserved[2]
+uint8_t  reserved
+uint8_t  length                 (0 = size, 1 = register × scale)
+uint32_t length_reg_index       (in the start event's register list)
+uint32_t length_scale
+uint32_t num_conditions         (all must hold)
+uint32_t reserved
+condition[num_conditions]:
+    uint32_t reg_index          (in the start event's register list)
+    uint32_t reserved
+    uint64_t value
 ```
 
 #### patch (type=6)

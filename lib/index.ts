@@ -29,6 +29,9 @@ const MAX_BLOCKS_PER_ADDRESS = 64;
 
 const SAMPLE_SOURCES = ["direct", "indirect"];
 const SAMPLE_READS: SampleRead["type"][] = ["bytes", "cstring"];
+const SAMPLE_LENGTHS = ["fixed", "register"];
+const MAX_SAMPLE_CONDITIONS = 4;
+const SAMPLE_CONDITION_SIZE = 16;
 const PATCH_KINDS: PatchSpec["type"][] = ["set-register", "skip", "branch", "callout"];
 const BRANCH_OUTCOMES: BranchOutcome[] = ["not-taken", "taken"];
 const SCOPE_SELECTIONS: ScopeSelection[] = ["include", "exclude"];
@@ -91,14 +94,12 @@ export class TraceSession {
         const address = spec.address.strip();
         this.#checkInScope(address);
         const source = parseSampleSource(spec.source);
-        const size = (spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize;
-        if (size < 1 || size > MAX_SAMPLE_SIZE) {
-            throw new Error(`a sample reads between 1 and ${MAX_SAMPLE_SIZE} bytes`);
-        }
-
+        const length = parseSampleLength((spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize);
+        const conditions = parseSampleConditions(spec.when);
         const id = getBackendApi().itrace_session_add_sample(this.#handle, address, registerIndex(source.register),
             source.offset ?? 0, SAMPLE_SOURCES.indexOf(source.indirect ? "indirect" : "direct"),
-            SAMPLE_READS.indexOf(spec.read.type), size);
+            SAMPLE_READS.indexOf(spec.read.type), length.max, SAMPLE_LENGTHS.indexOf(length.kind), length.regIndex,
+            length.scale, conditions.described, conditions.count);
         this.#invalidate(address);
         return id;
     }
@@ -343,6 +344,17 @@ export interface SampleSpec {
     source: string | SampleSource;
 
     read: SampleRead;
+
+    /**
+     * Samples only when registers hold values, all of them, which is checked
+     * inline, without the cost of a sample when they do not.
+     */
+    when?: SampleCondition | SampleCondition[];
+}
+
+export interface SampleCondition {
+    register: string;
+    equals: number | Int64 | UInt64 | NativePointer;
 }
 
 export interface SampleSource {
@@ -352,9 +364,21 @@ export interface SampleSource {
 }
 
 export type SampleRead =
-    | { type: "bytes", size: number }
-    | { type: "cstring", maxSize: number }
+    | { type: "bytes", size: SampleLength }
+    | { type: "cstring", maxSize: SampleLength }
     ;
+
+/**
+ * A number of bytes, or a register holding a count of units of `scale` bytes
+ * each, of which at most `max` bytes are read.
+ */
+export type SampleLength = number | RegisterSampleLength;
+
+export interface RegisterSampleLength {
+    register: string;
+    scale?: number;
+    max: number;
+}
 
 class SessionHandle extends NativePointer {
     callouts: PatchCalloutSpec[] = [];
@@ -581,6 +605,44 @@ function parseSampleSource(source: string | SampleSource): SampleSource {
     return { register, offset, indirect: open !== undefined };
 }
 
+function parseSampleLength(length: SampleLength) {
+    const max = (typeof length === "number") ? length : length.max;
+    if (max < 1 || max > MAX_SAMPLE_SIZE) {
+        throw new Error(`a sample reads between 1 and ${MAX_SAMPLE_SIZE} bytes`);
+    }
+
+    if (typeof length === "number") {
+        return { kind: "fixed", max, regIndex: 0, scale: 0 };
+    }
+
+    const scale = length.scale ?? 1;
+    if (!Number.isInteger(scale) || scale < 1) {
+        throw new Error("a sample's length scale is a positive integer");
+    }
+    return { kind: "register", max, regIndex: registerIndex(length.register), scale };
+}
+
+function parseSampleConditions(when: SampleCondition | SampleCondition[] | undefined) {
+    const conditions = (when === undefined) ? [] : [when].flat();
+    if (conditions.length > MAX_SAMPLE_CONDITIONS) {
+        throw new Error(`a sample has at most ${MAX_SAMPLE_CONDITIONS} conditions`);
+    }
+
+    const described = Memory.alloc(Math.max(conditions.length, 1) * SAMPLE_CONDITION_SIZE);
+    conditions.forEach(({ register, equals }, i) => {
+        const regIndex = registerIndex(register);
+        const firstGeneralPurpose = (Process.arch === "arm64") ? 3 : 1;
+        if (regIndex < firstGeneralPurpose || ["sp", "rsp"].includes(register.toLowerCase())) {
+            throw new Error(`a sample's condition cannot be on ${register}`);
+        }
+
+        const condition = described.add(i * SAMPLE_CONDITION_SIZE);
+        condition.writeU32(regIndex);
+        condition.add(8).writePointer(ptr(equals.toString()));
+    });
+    return { described, count: conditions.length };
+}
+
 function checkPatchable(spec: PatchSpec) {
     const insn = Instruction.parse(spec.address);
     const { mnemonic } = insn;
@@ -672,7 +734,8 @@ interface BackendApi {
     itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
         count: number): void;
     itrace_session_add_sample(session: NativePointer, address: NativePointer, regIndex: number, offset: number,
-        source: number, read: number, size: number): number;
+        source: number, read: number, size: number, length: number, lengthRegIndex: number, lengthScale: number,
+        conditions: NativePointer, numConditions: number): number;
     itrace_session_add_patch(session: NativePointer, address: NativePointer, kind: number, regIndex: number, value: UInt64,
         outcome: number, callout: NativePointer, calloutData: NativePointer): number;
     itrace_session_remove_probe(session: NativePointer, id: number, address: NativePointer): number;
@@ -691,7 +754,8 @@ function _getBackendApi(): BackendApi {
         itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
             ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),
         itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
-            ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32"], nativeOpts),
+            ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32", "uint", "uint32", "uint32", "pointer", "uint32"],
+            nativeOpts),
         itrace_session_add_patch: new NF(cm.itrace_session_add_patch, "uint32",
             ["pointer", "pointer", "uint", "uint32", "uint64", "uint", "pointer", "pointer"], nativeOpts),
         itrace_session_remove_probe: new NF(cm.itrace_session_remove_probe, "bool", ["pointer", "uint32", "pointer"], nativeOpts),
