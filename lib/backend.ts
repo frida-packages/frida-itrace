@@ -92,6 +92,7 @@ static void emit_buffer_write_impl (GumX86Writer * cw);
 
 static arm64_reg register_to_full_size_register (arm64_reg reg);
 static void emit_buffer_write_impl (GumArm64Writer * cw);
+static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize size, arm64_reg session_reg, gsize offset);
 
 #endif
 
@@ -388,12 +389,7 @@ transform (GumStalkerIterator * iterator,
       else if (reg == ARM64_REG_NZCV)
         gum_arm64_writer_put_mov_reg_nzcv (cw, temp_reg);
 
-      gsize offset = G_STRUCT_OFFSET (ITraceSession, log_buf) + log_buf_offset;
-      gsize alignment_delta = offset % size;
-      if (alignment_delta != 0)
-        offset += size - alignment_delta;
-      // TODO: Handle large offsets
-      gum_arm64_writer_put_str_reg_reg_offset (cw, source_reg, session_reg, offset);
+      emit_log_buf_store (cw, source_reg, size, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + log_buf_offset);
 
       ITraceBlockWrite write = { block_offset, cpu_reg_index };
       g_array_append_val (writes, write);
@@ -921,6 +917,26 @@ emit_buffer_write_impl (GumArm64Writer * cw)
   };
 
   gum_arm64_writer_put_bytes (cw, (const guint8 *) write_impl, sizeof (write_impl));
+}
+
+static void
+emit_log_buf_store (GumArm64Writer * cw,
+                    arm64_reg source_reg,
+                    gsize size,
+                    arm64_reg session_reg,
+                    gsize offset)
+{
+  if (offset % size == 0)
+  {
+    gum_arm64_writer_put_str_reg_reg_offset (cw, source_reg, session_reg, offset);
+    return;
+  }
+
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X0, offset);
+  gum_arm64_writer_put_add_reg_reg_reg (cw, ARM64_REG_X0, session_reg, ARM64_REG_X0);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, source_reg, ARM64_REG_X0, 0);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
 }
 
 #endif
