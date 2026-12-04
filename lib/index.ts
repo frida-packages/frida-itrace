@@ -38,7 +38,7 @@ export class TraceSession {
     #listener: InvocationListener | undefined;
 
     constructor(public strategy: TraceStrategy, public buffer: TraceBuffer) {
-        this.#nativeSession = Memory.alloc(16400);
+        this.#nativeSession = Memory.alloc(16408);
         this.#nativeSession.add(POINTER_SIZE).writePointer(buffer.regionBase);
 
         const endBuf = Memory.alloc(POINTER_SIZE);

@@ -62,15 +62,26 @@ the ring are always 8-aligned.
 ### Trace records
 
 Written at the end of each executed basic block. The first 8 bytes
-are the block's virtual address (always non-zero):
+are a header word holding the record's total size in the top 16 bits
+and the low 48 bits of the block's virtual address:
 
 ```
-uint64_t block_address          (non-zero)
+uint64_t header                 (record_size << 48 | (block_address & 0xffffffffffff))
 <register writes>               (layout defined by the compile event)
 ```
 
-The total size of each trace record is given by the `record_size`
-field in the corresponding compile event.
+The address is recovered by sign-extending bit 47, which restores the
+top bits of kernel addresses too: `(int64_t) (header << 16) >> 16`.
+
+The size equals the `record_size` field of the block's compile event
+and is never zero, so the header is never zero either. A reader can use
+it to step over a record of a block it has not been told about yet.
+
+A record is only written while that leaves 64 KiB free, which is kept
+for events. When there is not enough room, the record is dropped and
+counted in `lost`. Compile events are not dropped: one that does not
+fit even so is held back and written before the next event, once there
+is room. Records of its block can be decoded from then on.
 
 ### Events
 
@@ -98,7 +109,9 @@ Event types:
 #### compile (type=1)
 
 Emitted each time Stalker compiles a new basic block. Provides the
-metadata needed to parse subsequent trace records for that block.
+metadata needed to decode trace records for that block. Its
+`block_address` is the plain address, without the size in the top
+bits.
 
 ```
 uint64_t block_address

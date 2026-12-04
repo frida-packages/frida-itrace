@@ -36,6 +36,9 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_EVENT_HEADER_SIZE 16
 #define ITRACE_EVENT_SIZE(payload_size) (ITRACE_EVENT_HEADER_SIZE + (((payload_size) + 7) & ~(gsize) 7))
 
+#define ITRACE_RECORD_SIZE_SHIFT 48
+#define ITRACE_BLOCK_ADDRESS_MASK (((guint64) 1 << ITRACE_RECORD_SIZE_SHIFT) - 1)
+
 typedef enum _ITraceState ITraceState;
 typedef struct _ITraceSession ITraceSession;
 typedef struct _ITraceBuffer ITraceBuffer;
@@ -77,6 +80,7 @@ struct _ITraceSession
   GumModuleMap * modules;
   guint64 saved_base;
   GArray * event_buf;
+  GArray * pending_compile_events;
 };
 
 extern ITraceSession session;
@@ -104,8 +108,10 @@ static guint8 * begin_event (guint32 type, gsize payload_size);
 static void emit_event (guint32 type, const guint8 * payload, gsize payload_size);
 static void write_reg_spec (guint8 ** p, const gchar * name, guint8 reg_size);
 static void format_reg_name (gchar * name, gchar prefix, guint index);
+static void write_compile_event (void);
 static void write_event (void);
-static void itrace_buffer_write (ITraceBuffer * buffer, const guint8 * data, gsize size);
+static void flush_pending_compile_events (void);
+static gboolean itrace_buffer_write (ITraceBuffer * buffer, const guint8 * data, gsize size);
 
 static void panic (const char * format, ...);
 
@@ -114,11 +120,13 @@ init (void)
 {
   session.modules = gum_module_map_new ();
   session.event_buf = g_array_new (FALSE, FALSE, 1);
+  session.pending_compile_events = g_array_new (FALSE, FALSE, 1);
 }
 
 void
 finalize (void)
 {
+  g_array_free (session.pending_compile_events, TRUE);
   g_array_free (session.event_buf, TRUE);
   g_object_unref (session.modules);
 }
@@ -192,7 +200,8 @@ transform (GumStalkerIterator * iterator,
       gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum,
           G_STRUCT_OFFSET (ITraceSession, saved_regs), GUM_X86_RAX);
 
-      gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX, block_address);
+      gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX,
+          ((guint64) log_buf_offset << ITRACE_RECORD_SIZE_SHIFT) | (block_address & ITRACE_BLOCK_ADDRESS_MASK));
       gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum,
           G_STRUCT_OFFSET (ITraceSession, log_buf), GUM_X86_RAX);
 
@@ -251,7 +260,8 @@ transform (GumStalkerIterator * iterator,
 
       gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X27, ARM64_REG_LR,
           session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs), GUM_INDEX_SIGNED_OFFSET);
-      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X27, block_address);
+      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X27,
+          ((guint64) log_buf_offset << ITRACE_RECORD_SIZE_SHIFT) | (block_address & ITRACE_BLOCK_ADDRESS_MASK));
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X27, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf));
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X27, log_buf_offset);
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X27, session_reg, G_STRUCT_OFFSET (ITraceSession, pending_size));
@@ -487,7 +497,7 @@ transform (GumStalkerIterator * iterator,
 
   memcpy (p, (const guint8 *) (gsize) block_address, block_size);
 
-  write_event ();
+  write_compile_event ();
 
   g_array_free (writes, TRUE);
   g_free (name_buf);
@@ -685,6 +695,8 @@ emit_buffer_write_impl (GumX86Writer * cw)
     0x48, 0x8d, 0x44, 0x10, 0xff,       /* lea rax, [rax+rdx-1]             */
     0x4c, 0x29, 0xd0,                   /* sub rax, r10                     */
     /* check_headroom:                                                      */
+    0x48, 0x2d, 0x00, 0x00, 0x01, 0x00, /* sub rax, 0x10000                 */
+    0x0f, 0x82, 0x8e, 0x00, 0x00, 0x00, /* jb lost                          */
     0x48, 0x39, 0xc8,                   /* cmp rax, rcx                     */
     0x0f, 0x82, 0x85, 0x00, 0x00, 0x00, /* jb lost                          */
 
@@ -847,7 +859,8 @@ emit_buffer_write_impl (GumArm64Writer * cw)
     /* compute_final_headroom:                  */
     0x8b0b014aU, /* add x10, x10, x11           */
     /* check_headroom:                          */
-    0xeb14015fU, /* cmp x10, x20                */
+    0x9140428bU, /* add x11, x20, 0x10000       */
+    0xeb0b015fU, /* cmp x10, x11                */
     0x540000e2U, /* b.hs sufficient_headroom    */
     0x91004268U, /* add x8, x19, 0x10           */
     /* retry:                                   */
@@ -994,14 +1007,49 @@ format_reg_name (gchar * name,
 }
 
 static void
+write_compile_event (void)
+{
+  GArray * event = session.event_buf;
+
+  flush_pending_compile_events ();
+
+  if (session.pending_compile_events->len != 0 || !itrace_buffer_write (session.buffer, (const guint8 *) event->data, event->len))
+    g_array_append_vals (session.pending_compile_events, event->data, event->len);
+}
+
+static void
 write_event (void)
 {
   GArray * event = session.event_buf;
 
-  itrace_buffer_write (session.buffer, (const guint8 *) event->data, event->len);
+  flush_pending_compile_events ();
+
+  if (!itrace_buffer_write (session.buffer, (const guint8 *) event->data, event->len))
+    session.buffer->lost += 1;
 }
 
 static void
+flush_pending_compile_events (void)
+{
+  GArray * pending = session.pending_compile_events;
+  guint num_bytes_written = 0;
+
+  while (num_bytes_written != pending->len)
+  {
+    const guint8 * event = (const guint8 *) pending->data + num_bytes_written;
+    guint32 payload_size;
+    memcpy (&payload_size, event + 12, 4);
+    gsize event_size = ITRACE_EVENT_SIZE (payload_size);
+    if (!itrace_buffer_write (session.buffer, event, event_size))
+      break;
+    num_bytes_written += event_size;
+  }
+
+  if (num_bytes_written != 0)
+    g_array_remove_range (pending, 0, num_bytes_written);
+}
+
+static gboolean
 itrace_buffer_write (ITraceBuffer * buffer,
                      const guint8 * data,
                      gsize size)
@@ -1022,10 +1070,7 @@ itrace_buffer_write (ITraceBuffer * buffer,
     available = head - tail - 1;
 
   if (available < size)
-  {
-    buffer->lost += 1;
-    return;
-  }
+    return FALSE;
 
   gsize first_part = capacity - tail;
   if (first_part >= size)
@@ -1042,5 +1087,7 @@ itrace_buffer_write (ITraceBuffer * buffer,
 
   memory_barrier ();
   *(volatile guint64 *) &buffer->tail = new_tail;
+
+  return TRUE;
 }
 `;
