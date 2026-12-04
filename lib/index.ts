@@ -168,12 +168,14 @@ export class TraceSession {
     open() {
         const { strategy } = this;
         if (strategy.type === "thread") {
-            this.#followThread(strategy.threadId);
+            const { threadId } = strategy;
+            const thread = Process.enumerateThreads().find(t => t.id === threadId)!;
+            this.#followThread(threadId, thread.context.sp);
         } else {
             const session = this;
             this.#listener = Interceptor.attach(strategy.start, function () {
                 if (session.#threadId === undefined) {
-                    session.#followThread(this.threadId);
+                    session.#followThread(this.threadId, this.context.sp);
                 }
             });
         }
@@ -256,7 +258,10 @@ export class TraceSession {
         }
     }
 
-    #followThread(threadId: number) {
+    #followThread(threadId: number, stackPointer: NativePointer) {
+        const stack = Process.findRangeByAddress(stackPointer.strip())!;
+        getBackendApi().itrace_session_set_stack(this.#handle, stack.base, stack.base.add(stack.size));
+
         this.#threadId = threadId;
         endHandlers.set(this.#handle.toString(), this.#onEnd);
         Stalker.follow(threadId, {
@@ -773,6 +778,7 @@ interface BackendApi {
     itrace_session_free(session: NativePointer): void;
     itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
         count: number): void;
+    itrace_session_set_stack(session: NativePointer, base: NativePointer, top: NativePointer): void;
     itrace_session_add_sample(session: NativePointer, site: number, address: NativePointer, regIndex: number,
         offset: number, source: number, read: number, size: number, length: number, lengthRegIndex: number,
         lengthScale: number, conditions: NativePointer, numConditions: number): number;
@@ -794,6 +800,7 @@ function _getBackendApi(): BackendApi {
         itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
         itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
             ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),
+        itrace_session_set_stack: new NF(cm.itrace_session_set_stack, "void", ["pointer", "pointer", "pointer"], nativeOpts),
         itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
             ["pointer", "uint", "pointer", "uint32", "int64", "uint", "uint", "uint32", "uint", "uint32", "uint32", "pointer",
                 "uint32"], nativeOpts),

@@ -248,6 +248,8 @@ struct _ITraceSession
   guint32 next_probe_id;
   GHashTable * blocks;
   GHashTable * syscall_blocks;
+  GumAddress stack_base;
+  GumAddress stack_top;
   ITraceScopeSelection scope_selection;
   GArray * scope_ranges;
 };
@@ -266,7 +268,9 @@ static void on_patch_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void put_samples (GumStalkerIterator * iterator, ITraceWriter * cw, ITraceSession * session, GArray * probes);
 static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
 static gsize sample_size (const ITraceProbe * probe, const guint64 * regs);
-static gsize read_sample_data (GumAddress address, gsize size, ITraceSampleRead read, guint8 * data, ITraceSampleStatus * status);
+static gsize read_sample_data (const ITraceSession * session, GumAddress sp, GumAddress address, gsize size, ITraceSampleRead read,
+    guint8 * data, ITraceSampleStatus * status);
+static gsize read_memory (const ITraceSession * session, GumAddress sp, GumAddress address, gsize size, guint8 * buffer);
 static void free_probe (ITraceProbe * probe);
 static gboolean is_syscall (const cs_insn * insn);
 static void add_syscall_results (cs_regs regs, uint8_t * num_regs);
@@ -389,6 +393,15 @@ itrace_session_set_scope (ITraceSession * session,
   memcpy (p + 12, ranges, ranges_size);
 
   end_event (session);
+}
+
+void
+itrace_session_set_stack (ITraceSession * session,
+                          GumAddress base,
+                          GumAddress top)
+{
+  session->stack_base = base;
+  session->stack_top = top;
 }
 
 guint32
@@ -1200,14 +1213,20 @@ on_sample_hit (GumCpuContext * cpu_context,
                gpointer user_data)
 {
   const ITraceProbe * probe = user_data;
+  const ITraceSession * session = probe->session;
 
+#if defined (HAVE_I386)
+  GumAddress sp = cpu_context->rsp;
+#else
+  GumAddress sp = cpu_context->sp;
+#endif
   GumAddress address = ((guint64 *) cpu_context)[probe->reg_index] + probe->offset;
   ITraceSampleStatus status = ITRACE_SAMPLE_COMPLETE;
 
   if (probe->source == ITRACE_SAMPLE_SOURCE_INDIRECT)
   {
     GumAddress pointer;
-    if (gum_memory_read_into (GSIZE_TO_POINTER (address), sizeof (pointer), (guint8 *) &pointer) == sizeof (pointer))
+    if (read_memory (session, sp, address, sizeof (pointer), (guint8 *) &pointer) == sizeof (pointer))
       address = gum_strip_code_address (pointer);
     else
       status = ITRACE_SAMPLE_POINTER_FAULT;
@@ -1216,7 +1235,7 @@ on_sample_hit (GumCpuContext * cpu_context,
   guint8 record[ITRACE_SAMPLE_HEADER_SIZE + ITRACE_SAMPLE_MAX_SIZE + 8];
   gsize length = 0;
   if (status == ITRACE_SAMPLE_COMPLETE)
-    length = read_sample_data (address, sample_size (probe, (const guint64 *) cpu_context), probe->read,
+    length = read_sample_data (session, sp, address, sample_size (probe, (const guint64 *) cpu_context), probe->read,
         record + ITRACE_SAMPLE_HEADER_SIZE, &status);
 
   gsize size = ITRACE_SAMPLE_HEADER_SIZE + ((length + 7) & ~(gsize) 7);
@@ -1248,13 +1267,15 @@ sample_size (const ITraceProbe * probe,
 }
 
 static gsize
-read_sample_data (GumAddress address,
+read_sample_data (const ITraceSession * session,
+                  GumAddress sp,
+                  GumAddress address,
                   gsize size,
                   ITraceSampleRead read,
                   guint8 * data,
                   ITraceSampleStatus * status)
 {
-  gsize n = gum_memory_read_into (GSIZE_TO_POINTER (address), size, data);
+  gsize n = read_memory (session, sp, address, size, data);
 
   if (read == ITRACE_SAMPLE_READ_CSTRING)
   {
@@ -1276,6 +1297,25 @@ read_sample_data (GumAddress address,
     *status = ITRACE_SAMPLE_COMPLETE;
 
   return n;
+}
+
+static gsize
+read_memory (const ITraceSession * session,
+             GumAddress sp,
+             GumAddress address,
+             gsize size,
+             guint8 * buffer)
+{
+  gboolean on_followed_stack = sp >= session->stack_base && sp < session->stack_top;
+  gboolean in_live_part = address >= sp && address + size <= session->stack_top;
+
+  if (on_followed_stack && in_live_part)
+  {
+    memcpy (buffer, GSIZE_TO_POINTER (address), size);
+    return size;
+  }
+
+  return gum_memory_read_into (GSIZE_TO_POINTER (address), size, buffer);
 }
 
 static void

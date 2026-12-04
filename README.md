@@ -109,6 +109,10 @@ at most `maxSize` bytes, without its terminator; either at most 4096. A read
 from memory that is not there never crashes the target: the record says how
 far it got.
 
+A read from the live part of the followed thread's stack, between its stack
+pointer and the top, is a plain copy. Any other read asks the kernel, which
+takes a syscall each time: some 400 ns on macOS arm64, against 30 ns.
+
 The length can come from a register as the instruction is about to execute,
 counting units of `scale` bytes (1 by default), of which at most `max` bytes
 are read: `size: { register: "x2", scale: 4, max: 256 }`.
