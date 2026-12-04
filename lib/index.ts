@@ -29,6 +29,8 @@ const MAX_BLOCKS_PER_ADDRESS = 64;
 
 const SAMPLE_SOURCES = ["direct", "indirect"];
 const SAMPLE_READS: SampleRead["type"][] = ["bytes", "cstring"];
+const PATCH_KINDS: PatchSpec["type"][] = ["set-register", "skip", "branch", "callout"];
+const BRANCH_OUTCOMES: BranchOutcome[] = ["not-taken", "taken"];
 
 const getBackend = memoize(_getBackend);
 const getBackendApi = memoize(_getBackendApi);
@@ -69,6 +71,7 @@ export class TraceSession {
         this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress), buffer);
 
         options.samples?.forEach(spec => this.addSample(spec));
+        options.patches?.forEach(spec => this.addPatch(spec));
     }
 
     /**
@@ -91,6 +94,47 @@ export class TraceSession {
     }
 
     removeSample(id: number) {
+        this.#removeProbe(id);
+    }
+
+    /**
+     * Changes what the instruction at `spec.address` does each time it is
+     * about to execute, without touching the code, and returns the patch's
+     * id.
+     */
+    addPatch(spec: PatchSpec): number {
+        const address = spec.address.strip();
+        checkPatchable(spec);
+
+        let regIndex = 0;
+        let value: UInt64 = uint64(0);
+        let outcome = 0;
+        let callout = NULL;
+        let calloutData = NULL;
+        switch (spec.type) {
+            case "set-register":
+                regIndex = registerIndex(spec.register);
+                value = uint64(spec.value.toString());
+                break;
+            case "branch":
+                outcome = BRANCH_OUTCOMES.indexOf(spec.outcome);
+                break;
+            case "callout":
+                callout = spec.callout;
+                calloutData = spec.data ?? NULL;
+                break;
+        }
+
+        const id = getBackendApi().itrace_session_add_patch(this.#handle, address, PATCH_KINDS.indexOf(spec.type) + 1,
+            regIndex, value, outcome, callout, calloutData);
+        if (spec.type === "callout") {
+            this.#handle.callouts.push(spec);
+        }
+        this.#invalidate(address);
+        return id;
+    }
+
+    removePatch(id: number) {
         this.#removeProbe(id);
     }
 
@@ -164,6 +208,56 @@ export interface TraceSessionEvents {
 
 export interface TraceSessionOptions {
     samples?: SampleSpec[];
+    patches?: PatchSpec[];
+}
+
+export type PatchSpec =
+    | SetRegisterPatchSpec
+    | SkipPatchSpec
+    | BranchPatchSpec
+    | PatchCalloutSpec
+    ;
+
+/**
+ * Sets a register before the instruction executes. Not `pc` or `sp`.
+ */
+export interface SetRegisterPatchSpec {
+    type: "set-register";
+    address: NativePointer;
+    register: string;
+    value: number | Int64 | UInt64 | NativePointer;
+}
+
+/**
+ * Leaves the instruction out. Not an unconditional branch or a return,
+ * which have nowhere to go on to.
+ */
+export interface SkipPatchSpec {
+    type: "skip";
+    address: NativePointer;
+}
+
+/**
+ * Forces a conditional branch's outcome. The branch itself does not execute.
+ */
+export interface BranchPatchSpec {
+    type: "branch";
+    address: NativePointer;
+    outcome: BranchOutcome;
+}
+
+export type BranchOutcome = "taken" | "not-taken";
+
+/**
+ * Calls `callout` with the CPU context before the instruction executes,
+ * which it may change. A NativeCallback, or a function in a CModule, of
+ * type `void (GumCpuContext * cpu_context, gpointer data)`.
+ */
+export interface PatchCalloutSpec {
+    type: "callout";
+    address: NativePointer;
+    callout: NativePointer;
+    data?: NativePointer;
 }
 
 export interface SampleSpec {
@@ -193,6 +287,8 @@ export type SampleRead =
     ;
 
 class SessionHandle extends NativePointer {
+    callouts: PatchCalloutSpec[] = [];
+
     constructor(session: NativePointer, public buffer: TraceBuffer) {
         super(session);
         Script.bindWeak(this, freeSession.bind(null, session));
@@ -372,6 +468,35 @@ function parseSampleSource(source: string | SampleSource): SampleSource {
     return { register, offset, indirect: open !== undefined };
 }
 
+function checkPatchable(spec: PatchSpec) {
+    const insn = Instruction.parse(spec.address);
+    const { mnemonic } = insn;
+    const groups = insn.groups as string[];
+    const isConditionalBranch = (Process.arch === "arm64")
+        ? /^(b\.|cbn?z$|tbn?z$)/.test(mnemonic)
+        : mnemonic.startsWith("j") && mnemonic !== "jmp";
+
+    switch (spec.type) {
+        case "set-register": {
+            const index = registerIndex(spec.register);
+            if (index === 0 || spec.register.toLowerCase() === "sp" || spec.register.toLowerCase() === "rsp") {
+                throw new Error("cannot set pc or sp");
+            }
+            break;
+        }
+        case "skip":
+            if (groups.includes("return") || groups.includes("ret") || (groups.includes("jump") && !isConditionalBranch)) {
+                throw new Error(`cannot skip ${insn}: it has nowhere to go on to`);
+            }
+            break;
+        case "branch":
+            if (!isConditionalBranch) {
+                throw new Error(`${insn} is not a conditional branch`);
+            }
+            break;
+    }
+}
+
 function registerIndex(name: string): number {
     const index = getRegisterIndices()[name.toLowerCase()];
     if (index === undefined) {
@@ -433,6 +558,8 @@ interface BackendApi {
     itrace_session_free(session: NativePointer): void;
     itrace_session_add_sample(session: NativePointer, address: NativePointer, regIndex: number, offset: number,
         source: number, read: number, size: number): number;
+    itrace_session_add_patch(session: NativePointer, address: NativePointer, kind: number, regIndex: number, value: UInt64,
+        outcome: number, callout: NativePointer, calloutData: NativePointer): number;
     itrace_session_remove_probe(session: NativePointer, id: number, address: NativePointer): number;
     itrace_session_find_blocks(session: NativePointer, address: NativePointer, starts: NativePointer,
         capacity: number): number;
@@ -448,6 +575,8 @@ function _getBackendApi(): BackendApi {
         itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
         itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
             ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32"], nativeOpts),
+        itrace_session_add_patch: new NF(cm.itrace_session_add_patch, "uint32",
+            ["pointer", "pointer", "uint", "uint32", "uint64", "uint", "pointer", "pointer"], nativeOpts),
         itrace_session_remove_probe: new NF(cm.itrace_session_remove_probe, "bool", ["pointer", "uint32", "pointer"], nativeOpts),
         itrace_session_find_blocks: new NF(cm.itrace_session_find_blocks, "uint",
             ["pointer", "pointer", "pointer", "uint"], nativeOpts),

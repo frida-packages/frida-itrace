@@ -32,6 +32,7 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_EVENT_END     3
 #define ITRACE_EVENT_PANIC   4
 #define ITRACE_EVENT_SAMPLE  5
+#define ITRACE_EVENT_PATCH   6
 
 #define ITRACE_EVENT_POSITION_SIZE 8
 #define ITRACE_EVENT_HEADER_SIZE 16
@@ -42,9 +43,18 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_BLOCK_ADDRESS_MASK (((guint64) 1 << ITRACE_RECORD_SIZE_SHIFT) - 1)
 
 #define ITRACE_RECORD_KIND_SAMPLE 1
+#define ITRACE_RECORD_KIND_PATCH  2
 
 #define ITRACE_SAMPLE_HEADER_SIZE 24
 #define ITRACE_SAMPLE_MAX_SIZE 4096
+
+#if defined (HAVE_I386)
+# define ITRACE_FIRST_GPR_INDEX 1
+# define ITRACE_GPR_COUNT 16
+#else
+# define ITRACE_FIRST_GPR_INDEX 1
+# define ITRACE_GPR_COUNT 33
+#endif
 
 #define ITRACE_SPILL_SLOT_COUNT 9
 #define ITRACE_LOG_BUF_CAPACITY 2048
@@ -61,6 +71,9 @@ typedef enum _ITraceProbeKind ITraceProbeKind;
 typedef enum _ITraceSampleSource ITraceSampleSource;
 typedef enum _ITraceSampleRead ITraceSampleRead;
 typedef enum _ITraceSampleStatus ITraceSampleStatus;
+typedef enum _ITraceBranchOutcome ITraceBranchOutcome;
+typedef enum _ITraceInstructionFate ITraceInstructionFate;
+typedef void (* ITraceCallout) (GumCpuContext * cpu_context, gpointer user_data);
 
 enum _ITraceState
 {
@@ -118,6 +131,23 @@ struct _ITraceBlockWrite
 enum _ITraceProbeKind
 {
   ITRACE_PROBE_SAMPLE,
+  ITRACE_PROBE_SET_REGISTER,
+  ITRACE_PROBE_SKIP,
+  ITRACE_PROBE_BRANCH,
+  ITRACE_PROBE_CALLOUT,
+};
+
+enum _ITraceBranchOutcome
+{
+  ITRACE_BRANCH_NOT_TAKEN,
+  ITRACE_BRANCH_TAKEN,
+};
+
+enum _ITraceInstructionFate
+{
+  ITRACE_INSTRUCTION_KEPT,
+  ITRACE_INSTRUCTION_SKIPPED,
+  ITRACE_INSTRUCTION_REDIRECTED,
 };
 
 enum _ITraceSampleSource
@@ -151,6 +181,13 @@ struct _ITraceProbe
   gint64 offset;
   ITraceSampleSource source;
   ITraceSampleRead read;
+  guint64 value;
+  ITraceBranchOutcome outcome;
+  ITraceCallout callout;
+  gpointer callout_data;
+  guint32 log_offset;
+  guint32 first_reg;
+  guint32 num_regs;
 };
 
 struct _ITraceSession
@@ -178,6 +215,9 @@ extern void itrace_write_impl (void);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void collect_probes (ITraceSession * session, GumAddress address, GArray * probes);
+static ITraceInstructionFate put_patches (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes,
+    guint32 block_offset, guint * log_buf_offset, GArray * writes);
+static void on_patch_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void put_samples (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes);
 static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
 static gsize read_sample_data (GumAddress address, gsize size, ITraceSampleRead read, guint8 * data, ITraceSampleStatus * status);
@@ -185,6 +225,7 @@ static void free_probe (ITraceProbe * probe);
 static void remember_block (ITraceSession * session, GumAddress start, GumAddress end);
 static gboolean ends_block (csh capstone, const cs_insn * insn);
 static ITraceTerminator classify_terminator (csh capstone, const cs_insn * insn);
+static GumAddress branch_target (const cs_insn * insn);
 
 #if defined (HAVE_I386)
 
@@ -304,6 +345,46 @@ itrace_session_add_sample (ITraceSession * session,
   return probe.id;
 }
 
+guint32
+itrace_session_add_patch (ITraceSession * session,
+                          GumAddress address,
+                          ITraceProbeKind kind,
+                          guint32 reg_index,
+                          guint64 value,
+                          ITraceBranchOutcome outcome,
+                          ITraceCallout callout,
+                          gpointer callout_data)
+{
+  ITraceProbe probe = {
+    .address = address,
+    .kind = kind,
+    .reg_index = reg_index,
+    .value = value,
+    .outcome = outcome,
+    .callout = callout,
+    .callout_data = callout_data,
+  };
+
+  g_mutex_lock (&session->probe_lock);
+  probe.id = session->next_probe_id++;
+
+  guint8 payload[32] = { 0, };
+  guint32 kind_value = kind;
+  guint32 outcome_value = outcome;
+  memcpy (payload, &address, 8);
+  memcpy (payload + 8, &probe.id, 4);
+  memcpy (payload + 12, &kind_value, 4);
+  memcpy (payload + 16, &value, 8);
+  memcpy (payload + 24, &reg_index, 4);
+  memcpy (payload + 28, &outcome_value, 4);
+  emit_event (session, ITRACE_EVENT_PATCH, payload, sizeof (payload));
+
+  g_array_append_val (session->probes, probe);
+  g_mutex_unlock (&session->probe_lock);
+
+  return probe.id;
+}
+
 gboolean
 itrace_session_remove_probe (ITraceSession * session,
                              guint32 id,
@@ -402,9 +483,11 @@ transform (GumStalkerIterator * iterator,
     }
 
     collect_probes (session, insn->address, probes);
+    ITraceInstructionFate fate = put_patches (iterator, session, probes, insn->address - block_address, &log_buf_offset, writes);
     put_samples (iterator, session, probes);
 
-    gboolean is_last_in_block = ends_block (capstone, insn);
+    gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
+        fate == ITRACE_INSTRUCTION_REDIRECTED;
 
     cs_regs regs_read, regs_written;
     uint8_t num_regs_read, num_regs_written;
@@ -496,6 +579,15 @@ transform (GumStalkerIterator * iterator,
       }
     }
 #endif
+
+    if (fate == ITRACE_INSTRUCTION_SKIPPED)
+      continue;
+
+    if (fate == ITRACE_INSTRUCTION_REDIRECTED)
+    {
+      gum_stalker_iterator_put_chaining_jump (iterator, GSIZE_TO_POINTER (branch_target (insn)));
+      continue;
+    }
 
     gum_stalker_iterator_keep (iterator);
 
@@ -821,6 +913,75 @@ collect_probes (ITraceSession * session,
   g_mutex_unlock (&session->probe_lock);
 }
 
+static ITraceInstructionFate
+put_patches (GumStalkerIterator * iterator,
+             ITraceSession * session,
+             GArray * probes,
+             guint32 block_offset,
+             guint * log_buf_offset,
+             GArray * writes)
+{
+  ITraceInstructionFate fate = ITRACE_INSTRUCTION_KEPT;
+
+  for (guint i = 0; i != probes->len; i++)
+  {
+    const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
+    if (probe->kind == ITRACE_PROBE_SAMPLE)
+      continue;
+
+    ITraceProbe * site = g_memdup2 (probe, sizeof (ITraceProbe));
+    site->session = session;
+
+    switch (probe->kind)
+    {
+      case ITRACE_PROBE_SET_REGISTER:
+        site->first_reg = probe->reg_index;
+        site->num_regs = 1;
+        break;
+      case ITRACE_PROBE_CALLOUT:
+        site->first_reg = ITRACE_FIRST_GPR_INDEX;
+        site->num_regs = ITRACE_GPR_COUNT;
+        break;
+      case ITRACE_PROBE_BRANCH:
+        fate = (probe->outcome == ITRACE_BRANCH_TAKEN) ? ITRACE_INSTRUCTION_REDIRECTED : ITRACE_INSTRUCTION_SKIPPED;
+        break;
+      default:
+        fate = ITRACE_INSTRUCTION_SKIPPED;
+        break;
+    }
+
+    site->log_offset = G_STRUCT_OFFSET (ITraceSession, log_buf) + *log_buf_offset;
+    for (guint32 j = 0; j != site->num_regs; j++)
+    {
+      ITraceBlockWrite write = { block_offset, site->first_reg + j };
+      g_array_append_val (writes, write);
+    }
+    *log_buf_offset += site->num_regs * 8;
+
+    gum_stalker_iterator_put_callout (iterator, on_patch_hit, site, (GDestroyNotify) free_probe);
+  }
+
+  return fate;
+}
+
+static void
+on_patch_hit (GumCpuContext * cpu_context,
+              gpointer user_data)
+{
+  const ITraceProbe * probe = user_data;
+  guint64 * regs = (guint64 *) cpu_context;
+
+  guint64 header = ((guint64) (8 | ITRACE_RECORD_KIND_PATCH) << ITRACE_RECORD_SIZE_SHIFT) | probe->id;
+  write_record (probe->session->buffer, (const guint8 *) &header, sizeof (header));
+
+  if (probe->kind == ITRACE_PROBE_SET_REGISTER)
+    regs[probe->reg_index] = probe->value;
+  else if (probe->kind == ITRACE_PROBE_CALLOUT)
+    probe->callout (cpu_context, probe->callout_data);
+
+  memcpy ((guint8 *) probe->session + probe->log_offset, regs + probe->first_reg, probe->num_regs * 8);
+}
+
 static void
 put_samples (GumStalkerIterator * iterator,
              ITraceSession * session,
@@ -953,6 +1114,18 @@ classify_terminator (csh capstone,
     return ITRACE_TERMINATOR_RETURN;
 
   return ITRACE_TERMINATOR_JUMP;
+}
+
+static GumAddress
+branch_target (const cs_insn * insn)
+{
+#if defined (HAVE_I386)
+  const cs_x86 * x86 = &insn->detail->x86;
+  return x86->operands[x86->op_count - 1].imm;
+#else
+  const cs_arm64 * arm64 = &insn->detail->arm64;
+  return arm64->operands[arm64->op_count - 1].imm;
+#endif
 }
 
 static void

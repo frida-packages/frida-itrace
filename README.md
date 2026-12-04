@@ -72,12 +72,41 @@ far it got.
 Samples can be added and removed while the session is open. Stalker then
 compiles the blocks holding their addresses again.
 
+## Patches
+
+A patch changes what an instruction does each time it is about to execute,
+without touching the code:
+
+```js
+session.addPatch({ type: "set-register", address, register: "x0", value: 0 });
+session.addPatch({ type: "skip", address });
+session.addPatch({ type: "branch", address, outcome: "taken" });
+session.addPatch({ type: "callout", address, callout, data });
+```
+
+- `set-register` sets a register first; not PC or SP.
+- `skip` leaves the instruction out; not an unconditional branch or a return,
+  which have nowhere to go on to.
+- `branch` forces a conditional branch's outcome: the branch itself does not
+  execute, and Stalker goes on following wherever it was sent.
+- `callout` calls a `NativeCallback`, or a function in a `CModule`, of type
+  `void (GumCpuContext * cpu_context, gpointer data)`, which may change the
+  CPU context. The session keeps the callout and its `data` alive for as long
+  as it lives, even after the patch is removed.
+
+The trace shows what the patch did: the registers it may have changed are
+recorded as written before the instruction, and every time a patch applies, a
+patch record says so. Patches apply before samples at the same address, in the
+order they were added, and like samples they can be added and removed while
+the session is open.
+
 ## Compatibility
 
 Version 8 needs Frida 17.31.0 or later, whose Gum provides
-`gum_memory_read_into()`, holds the `data` given to `Stalker.follow()` until the
-followed thread has left the code compiled for it, and releases the callouts of
-a block that outgrew itself when it is compiled again.
+`gum_memory_read_into()` and `gum_stalker_iterator_put_chaining_jump()`, holds
+the `data` given to `Stalker.follow()` until the followed thread has left the
+code compiled for it, and releases the callouts of a block that outgrew itself
+when it is compiled again.
 
 Version 7 and later use Stalker's user data register, so they require a Frida
 build that provides `getUserDataReg()` on Stalker iterators. Tracers built
@@ -198,8 +227,8 @@ it to step over a record of a block it has not been told about yet, which
 happens to the records written while the block's compile event waits for
 room.
 
-Sample records are written as the instruction is about to execute, so they
-come before the record of the block it belongs to.
+Sample and patch records are written as the instruction is about to
+execute, so they come before the record of the block it belongs to.
 
 #### sample (kind=1)
 
@@ -214,6 +243,12 @@ uint8_t  data[length]           (zero-padded up to a multiple of 8)
 A read is truncated when it ran into memory that is not there, or when a C
 string did not end within `maxSize` bytes. A fault means nothing could be read
 at `address`, and a pointer fault that the pointer to read from could not be.
+
+#### patch (kind=2)
+
+```
+uint64_t header                 (8 << 48 | 2 << 48 | patch_id)
+```
 
 ### Events
 
@@ -238,15 +273,16 @@ Event types:
 | end     | 3 | Tracing ended           |
 | panic   | 4 | Fatal instrumentation error |
 | sample  | 5 | Sample described        |
+| patch   | 6 | Patch described         |
 
 #### compile (type=1)
 
 Emitted each time Stalker compiles a basic block, which it does again when a
-sample in it is added or removed. Provides the metadata needed to decode trace
-records for that block, and the latest one for a block describes the records
-that follow it. A block that outgrew its space is described twice in a row:
-first as compiled to measure it, then as it runs. Its `block_address` is the
-plain address, without the size in the top bits.
+sample or patch in it is added or removed. Provides the metadata needed to
+decode trace records for that block, and the latest one for a block describes
+the records that follow it. A block that outgrew its space is described twice in
+a row: first as compiled to measure it, then as it runs. Its `block_address` is
+the plain address, without the size in the top bits.
 
 ```
 uint64_t block_address
@@ -323,7 +359,20 @@ uint8_t  read                   (0 = bytes, 1 = C string)
 uint8_t  reserved[2]
 ```
 
-Sample ids are unique within a session.
+#### patch (type=6)
+
+Emitted when a patch is added, before any of its records.
+
+```
+uint64_t address                (of the instruction)
+uint32_t patch_id
+uint32_t kind                   (1 = set-register, 2 = skip, 3 = branch, 4 = callout)
+uint64_t value                  (set-register)
+uint32_t reg_index              (set-register)
+uint32_t outcome                (branch: 0 = not taken, 1 = taken)
+```
+
+Ids are unique within a session, across samples and patches.
 
 ## Out-of-process reading
 
