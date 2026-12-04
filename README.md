@@ -52,9 +52,12 @@ lost if the target crashes.
 offset 0:   uint64  head        (read cursor, owned by consumer)
 offset 8:   uint64  tail        (write cursor, owned by producer)
 offset 16:  uint64  lost        (records dropped due to full buffer)
-offset 24:  uint64  capacity
+offset 24:  uint64  capacity    (a multiple of 8)
 offset 32:  uint8[] data
 ```
+
+Every record and event occupies a multiple of 8 bytes, so positions in
+the ring are always 8-aligned.
 
 ### Trace records
 
@@ -77,8 +80,11 @@ first 8 bytes. All events share a common 16-byte header:
 ```
 uint64_t sentinel = 0
 uint32_t type
-uint32_t payload_size           (bytes after header)
+uint32_t payload_size           (bytes after header, excluding padding)
 ```
+
+The payload is followed by zero padding up to a multiple of 8, so the
+next item starts `16 + align8(payload_size)` bytes after the event.
 
 Event types:
 

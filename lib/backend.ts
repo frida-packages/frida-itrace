@@ -34,6 +34,7 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_EVENT_PANIC   4
 
 #define ITRACE_EVENT_HEADER_SIZE 16
+#define ITRACE_EVENT_SIZE(payload_size) (ITRACE_EVENT_HEADER_SIZE + (((payload_size) + 7) & ~(gsize) 7))
 
 typedef enum _ITraceState ITraceState;
 typedef struct _ITraceSession ITraceSession;
@@ -937,7 +938,7 @@ begin_event (guint32 type,
              gsize payload_size)
 {
   GArray * event = session.event_buf;
-  g_array_set_size (event, ITRACE_EVENT_HEADER_SIZE + payload_size);
+  g_array_set_size (event, ITRACE_EVENT_SIZE (payload_size));
 
   guint8 * p = (guint8 *) event->data;
   memset (p, 0, event->len);

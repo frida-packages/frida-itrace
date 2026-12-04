@@ -115,7 +115,7 @@ export class TraceBuffer {
 
     static create(config: TraceBufferConfig = {}): TraceBuffer {
         const stateSize = 4 * POINTER_SIZE;
-        const capacity = config.capacity ?? 32 * 1024 * 1024;
+        const capacity = roundUpToWordSize(config.capacity ?? 32 * 1024 * 1024);
         const regionSize = roundUpToPageSize(stateSize + capacity);
 
         const nativeBuffer = Memory.alloc(regionSize);
@@ -346,6 +346,13 @@ function makeArm64BufferReadImpl() {
     const read = new NativeFunction(code.sign(), "uint", ["pointer", "pointer", "uint"], { exceptions: "propagate" });
     Object.defineProperty(read, "$code", { value: code });
     return read;
+}
+
+function roundUpToWordSize(size: number) {
+    const offset = size % 8;
+    return (offset === 0)
+        ? size
+        : size + (8 - offset);
 }
 
 function roundUpToPageSize(size: number) {
