@@ -43,10 +43,41 @@ sees it freed.
 A buffer created with `TraceBuffer.create()` likewise lives until its
 `TraceBuffer` and every session writing to it are gone.
 
+## Samples
+
+A sample reads memory each time an instruction is about to execute, and
+writes what it read to the trace, in order with the block records:
+
+```js
+const session = new TraceSession(strategy, buffer, {
+    samples: [
+        { address: open, source: "x0", read: { type: "cstring", maxSize: 256 } },
+    ],
+});
+const id = session.addSample({
+    address: handler,
+    source: "[x1+8]",
+    read: { type: "bytes", size: 64 },
+});
+session.removeSample(id);
+```
+
+`source` names a register, optionally with an offset, and in brackets it reads
+a pointer from there first: `"x1"`, `"x1+8"`, `"[x1]"` and `"[x1+8]"` (or
+`{ register, offset, indirect }`). A read takes `size` bytes, or a C string of
+at most `maxSize` bytes, without its terminator; either at most 4096. A read
+from memory that is not there never crashes the target: the record says how
+far it got.
+
+Samples can be added and removed while the session is open. Stalker then
+compiles the blocks holding their addresses again.
+
 ## Compatibility
 
-Version 8 needs Frida 17.31.0 or later, whose `Stalker.follow()` holds its
-`data` until the followed thread has left the code compiled for it.
+Version 8 needs Frida 17.31.0 or later, whose Gum provides
+`gum_memory_read_into()`, holds the `data` given to `Stalker.follow()` until the
+followed thread has left the code compiled for it, and releases the callouts of
+a block that outgrew itself when it is compiled again.
 
 Version 7 and later use Stalker's user data register, so they require a Frida
 build that provides `getUserDataReg()` on Stalker iterators. Tracers built
@@ -167,6 +198,23 @@ it to step over a record of a block it has not been told about yet, which
 happens to the records written while the block's compile event waits for
 room.
 
+Sample records are written as the instruction is about to execute, so they
+come before the record of the block it belongs to.
+
+#### sample (kind=1)
+
+```
+uint64_t header                 (record_size << 48 | 1 << 48 | sample_id)
+uint64_t address                (what was read from, or the pointer that could not be)
+uint32_t status                 (0 = complete, 1 = truncated, 2 = fault, 3 = pointer fault)
+uint32_t length                 (bytes read)
+uint8_t  data[length]           (zero-padded up to a multiple of 8)
+```
+
+A read is truncated when it ran into memory that is not there, or when a C
+string did not end within `maxSize` bytes. A fault means nothing could be read
+at `address`, and a pointer fault that the pointer to read from could not be.
+
 ### Events
 
 Events are distinguished from trace records by a zero sentinel in the
@@ -189,13 +237,16 @@ Event types:
 | start   | 2 | Tracing started         |
 | end     | 3 | Tracing ended           |
 | panic   | 4 | Fatal instrumentation error |
+| sample  | 5 | Sample described        |
 
 #### compile (type=1)
 
-Emitted each time Stalker compiles a new basic block. Provides the
-metadata needed to decode trace records for that block. Its
-`block_address` is the plain address, without the size in the top
-bits.
+Emitted each time Stalker compiles a basic block, which it does again when a
+sample in it is added or removed. Provides the metadata needed to decode trace
+records for that block, and the latest one for a block describes the records
+that follow it. A block that outgrew its space is described twice in a row:
+first as compiled to measure it, then as it runs. Its `block_address` is the
+plain address, without the size in the top bits.
 
 ```
 uint64_t block_address
@@ -256,6 +307,23 @@ payload.
 
 Emitted on fatal instrumentation errors (e.g. unhandled register).
 Payload is the raw message bytes; length equals `payload_size`.
+
+#### sample (type=5)
+
+Emitted when a sample is added, before any of its records.
+
+```
+uint64_t address                (of the instruction)
+uint32_t sample_id
+uint32_t reg_index              (in the start event's register list)
+int64_t  offset
+uint32_t size                   (bytes, or the C string's maximum)
+uint8_t  source                 (0 = register + offset, 1 = pointer read from there)
+uint8_t  read                   (0 = bytes, 1 = C string)
+uint8_t  reserved[2]
+```
+
+Sample ids are unique within a session.
 
 ## Out-of-process reading
 

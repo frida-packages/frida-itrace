@@ -24,6 +24,12 @@ const KERN_SUCCESS = 0;
 const VM_FLAGS_ANYWHERE = 1;
 const VM_INHERIT_NONE = 2;
 
+const MAX_SAMPLE_SIZE = 4096;
+const MAX_BLOCKS_PER_ADDRESS = 64;
+
+const SAMPLE_SOURCES = ["direct", "indirect"];
+const SAMPLE_READS: SampleRead["type"][] = ["bytes", "cstring"];
+
 const getBackend = memoize(_getBackend);
 const getBackendApi = memoize(_getBackendApi);
 const getReadImpl = memoize(_getReadImpl);
@@ -53,11 +59,39 @@ export class TraceSession {
     #threadId: number | undefined;
     #listener: InvocationListener | undefined;
 
-    constructor(public strategy: TraceStrategy, public buffer: TraceBuffer) {
+    constructor(
+            public strategy: TraceStrategy,
+            public buffer: TraceBuffer,
+            options: TraceSessionOptions = {}) {
         const api = getBackendApi();
 
         const endAddress = (strategy.type === "range") ? strategy.end : NULL;
         this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress), buffer);
+
+        options.samples?.forEach(spec => this.addSample(spec));
+    }
+
+    /**
+     * Reads memory each time the instruction at `spec.address` is about to
+     * execute, and returns the sample's id.
+     */
+    addSample(spec: SampleSpec): number {
+        const address = spec.address.strip();
+        const source = parseSampleSource(spec.source);
+        const size = (spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize;
+        if (size < 1 || size > MAX_SAMPLE_SIZE) {
+            throw new Error(`a sample reads between 1 and ${MAX_SAMPLE_SIZE} bytes`);
+        }
+
+        const id = getBackendApi().itrace_session_add_sample(this.#handle, address, registerIndex(source.register),
+            source.offset ?? 0, SAMPLE_SOURCES.indexOf(source.indirect ? "indirect" : "direct"),
+            SAMPLE_READS.indexOf(spec.read.type), size);
+        this.#invalidate(address);
+        return id;
+    }
+
+    removeSample(id: number) {
+        this.#removeProbe(id);
     }
 
     open() {
@@ -86,6 +120,27 @@ export class TraceSession {
         }
     }
 
+    #removeProbe(id: number) {
+        const address = Memory.alloc(Process.pointerSize);
+        if (!getBackendApi().itrace_session_remove_probe(this.#handle, id, address)) {
+            throw new Error(`no probe with id ${id}`);
+        }
+        this.#invalidate(address.readPointer());
+    }
+
+    #invalidate(address: NativePointer) {
+        const threadId = this.#threadId;
+        if (threadId === undefined) {
+            return;
+        }
+
+        const starts = Memory.alloc(MAX_BLOCKS_PER_ADDRESS * 8);
+        const n = getBackendApi().itrace_session_find_blocks(this.#handle, address, starts, MAX_BLOCKS_PER_ADDRESS);
+        for (let i = 0; i !== n; i++) {
+            Stalker.invalidate(threadId, starts.add(i * 8).readPointer());
+        }
+    }
+
     #followThread(threadId: number) {
         this.#threadId = threadId;
         endHandlers.set(this.#handle.toString(), this.#onEnd);
@@ -106,6 +161,36 @@ export class TraceSession {
 export interface TraceSessionEvents {
     end: () => void,
 }
+
+export interface TraceSessionOptions {
+    samples?: SampleSpec[];
+}
+
+export interface SampleSpec {
+    /**
+     * Address of the instruction to sample before.
+     */
+    address: NativePointer;
+
+    /**
+     * Where the memory is: a register, an offset from one, or a pointer read
+     * from there. As a string: `"x1"`, `"x1+8"`, `"[x1]"` or `"[x1+8]"`.
+     */
+    source: string | SampleSource;
+
+    read: SampleRead;
+}
+
+export interface SampleSource {
+    register: string;
+    offset?: number;
+    indirect?: boolean;
+}
+
+export type SampleRead =
+    | { type: "bytes", size: number }
+    | { type: "cstring", maxSize: number }
+    ;
 
 class SessionHandle extends NativePointer {
     constructor(session: NativePointer, public buffer: TraceBuffer) {
@@ -273,6 +358,46 @@ export interface TraceBufferReaderConfig {
     chunkSize?: number;
 }
 
+function parseSampleSource(source: string | SampleSource): SampleSource {
+    if (typeof source !== "string") {
+        return source;
+    }
+
+    const match = /^\s*(\[)?\s*(\w+)\s*(?:([+-])\s*(0x[0-9a-f]+|\d+))?\s*(\])?\s*$/i.exec(source);
+    if (match === null || (match[1] === undefined) !== (match[5] === undefined)) {
+        throw new Error(`invalid sample source: ${source}`);
+    }
+    const [, open, register, sign, magnitude] = match;
+    const offset = (magnitude !== undefined) ? parseInt(magnitude) * ((sign === "-") ? -1 : 1) : 0;
+    return { register, offset, indirect: open !== undefined };
+}
+
+function registerIndex(name: string): number {
+    const index = getRegisterIndices()[name.toLowerCase()];
+    if (index === undefined) {
+        throw new Error(`unsupported register: ${name}`);
+    }
+    return index;
+}
+
+const getRegisterIndices = memoize(_getRegisterIndices);
+
+function _getRegisterIndices(): Record<string, number> {
+    const indices: Record<string, number> = {};
+    if (Process.arch === "arm64") {
+        ["pc", "sp", "nzcv"].forEach((name, i) => { indices[name] = i; });
+        for (let i = 0; i !== 29; i++) {
+            indices[`x${i}`] = 3 + i;
+        }
+        indices.fp = indices.x29 = 32;
+        indices.lr = indices.x30 = 33;
+    } else {
+        ["rip", "r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rsp", "rbx", "rdx", "rcx", "rax"]
+            .forEach((name, i) => { indices[name] = i; });
+    }
+    return indices;
+}
+
 function getRegion(buffer: TraceBuffer): NativePointer {
     const region = regions.get(buffer);
     if (region === undefined) {
@@ -306,6 +431,11 @@ interface BackendApi {
     itrace_region_free(region: NativePointer): void;
     itrace_session_new(region: NativePointer, endAddress: NativePointer): NativePointer;
     itrace_session_free(session: NativePointer): void;
+    itrace_session_add_sample(session: NativePointer, address: NativePointer, regIndex: number, offset: number,
+        source: number, read: number, size: number): number;
+    itrace_session_remove_probe(session: NativePointer, id: number, address: NativePointer): number;
+    itrace_session_find_blocks(session: NativePointer, address: NativePointer, starts: NativePointer,
+        capacity: number): number;
 }
 
 function _getBackendApi(): BackendApi {
@@ -316,6 +446,11 @@ function _getBackendApi(): BackendApi {
         itrace_region_free: new NF(cm.itrace_region_free, "void", ["pointer"], nativeOpts),
         itrace_session_new: new NF(cm.itrace_session_new, "pointer", ["pointer", "pointer"], nativeOpts),
         itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
+        itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
+            ["pointer", "pointer", "uint32", "int64", "uint", "uint", "uint32"], nativeOpts),
+        itrace_session_remove_probe: new NF(cm.itrace_session_remove_probe, "bool", ["pointer", "uint32", "pointer"], nativeOpts),
+        itrace_session_find_blocks: new NF(cm.itrace_session_find_blocks, "uint",
+            ["pointer", "pointer", "pointer", "uint"], nativeOpts),
     } as BackendApi;
 }
 

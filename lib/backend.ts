@@ -1,5 +1,6 @@
 export const code = `#line 2 "backend.ts"
 #include <string.h>
+#include <gum/gummemory.h>
 #include <gum/gummodulemap.h>
 #include <gum/gumstalker.h>
 
@@ -30,13 +31,20 @@ export const code = `#line 2 "backend.ts"
 #define ITRACE_EVENT_START   2
 #define ITRACE_EVENT_END     3
 #define ITRACE_EVENT_PANIC   4
+#define ITRACE_EVENT_SAMPLE  5
 
 #define ITRACE_EVENT_POSITION_SIZE 8
 #define ITRACE_EVENT_HEADER_SIZE 16
 #define ITRACE_EVENT_SIZE(payload_size) (ITRACE_EVENT_HEADER_SIZE + (((payload_size) + 7) & ~(gsize) 7))
 
 #define ITRACE_RECORD_SIZE_SHIFT 48
+#define ITRACE_RECORD_SIZE_MASK 0xfff8
 #define ITRACE_BLOCK_ADDRESS_MASK (((guint64) 1 << ITRACE_RECORD_SIZE_SHIFT) - 1)
+
+#define ITRACE_RECORD_KIND_SAMPLE 1
+
+#define ITRACE_SAMPLE_HEADER_SIZE 24
+#define ITRACE_SAMPLE_MAX_SIZE 4096
 
 #define ITRACE_SPILL_SLOT_COUNT 9
 #define ITRACE_LOG_BUF_CAPACITY 2048
@@ -47,11 +55,16 @@ typedef struct _ITraceRegion ITraceRegion;
 typedef struct _ITraceSession ITraceSession;
 typedef struct _ITraceBuffer ITraceBuffer;
 typedef struct _ITraceBlockWrite ITraceBlockWrite;
+typedef enum _ITraceOverrun ITraceOverrun;
+typedef struct _ITraceProbe ITraceProbe;
+typedef enum _ITraceProbeKind ITraceProbeKind;
+typedef enum _ITraceSampleSource ITraceSampleSource;
+typedef enum _ITraceSampleRead ITraceSampleRead;
+typedef enum _ITraceSampleStatus ITraceSampleStatus;
 
 enum _ITraceState
 {
   ITRACE_STATE_CREATED,
-  ITRACE_STATE_STARTING,
   ITRACE_STATE_STARTED,
   ITRACE_STATE_ENDED,
 };
@@ -62,6 +75,12 @@ enum _ITraceTerminator
   ITRACE_TERMINATOR_CALL,
   ITRACE_TERMINATOR_RETURN,
   ITRACE_TERMINATOR_JUMP,
+};
+
+enum _ITraceOverrun
+{
+  ITRACE_OVERRUN_DROP_NEWEST,
+  ITRACE_OVERRUN_DROP_OLDEST,
 };
 
 struct _ITraceBuffer
@@ -96,6 +115,44 @@ struct _ITraceBlockWrite
   guint32 reg_index;
 };
 
+enum _ITraceProbeKind
+{
+  ITRACE_PROBE_SAMPLE,
+};
+
+enum _ITraceSampleSource
+{
+  ITRACE_SAMPLE_SOURCE_DIRECT,
+  ITRACE_SAMPLE_SOURCE_INDIRECT,
+};
+
+enum _ITraceSampleRead
+{
+  ITRACE_SAMPLE_READ_BYTES,
+  ITRACE_SAMPLE_READ_CSTRING,
+};
+
+enum _ITraceSampleStatus
+{
+  ITRACE_SAMPLE_COMPLETE,
+  ITRACE_SAMPLE_TRUNCATED,
+  ITRACE_SAMPLE_FAULT,
+  ITRACE_SAMPLE_POINTER_FAULT,
+};
+
+struct _ITraceProbe
+{
+  GumAddress address;
+  guint32 id;
+  ITraceProbeKind kind;
+  ITraceSession * session;
+  guint32 reg_index;
+  guint32 size;
+  gint64 offset;
+  ITraceSampleSource source;
+  ITraceSampleRead read;
+};
+
 struct _ITraceSession
 {
   ITraceBuffer * buffer;
@@ -108,26 +165,36 @@ struct _ITraceSession
   ITraceRegion * region;
   GumAddress end_address;
   GumModuleMap * modules;
-  GumAddress write_impl;
+  GMutex probe_lock;
+  GArray * probes;
+  guint32 next_probe_id;
+  GHashTable * blocks;
 };
 
 extern void on_end (ITraceSession * session);
 extern int munmap (void * address, gsize size);
+extern void itrace_write_impl (void);
 
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
+static void collect_probes (ITraceSession * session, GumAddress address, GArray * probes);
+static void put_samples (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes);
+static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
+static gsize read_sample_data (GumAddress address, gsize size, ITraceSampleRead read, guint8 * data, ITraceSampleStatus * status);
+static void free_probe (ITraceProbe * probe);
+static void remember_block (ITraceSession * session, GumAddress start, GumAddress end);
 static gboolean ends_block (csh capstone, const cs_insn * insn);
 static ITraceTerminator classify_terminator (csh capstone, const cs_insn * insn);
 
 #if defined (HAVE_I386)
 
 static x86_reg register_to_full_size_register (x86_reg reg);
-static void emit_buffer_write_impl (GumX86Writer * cw);
+static void contain_write_impl (void);
 
 #elif defined (HAVE_ARM64)
 
 static arm64_reg register_to_full_size_register (arm64_reg reg);
-static void emit_buffer_write_impl (GumArm64Writer * cw);
+static void contain_write_impl (void);
 static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize size, arm64_reg session_reg, gsize offset);
 
 #endif
@@ -139,6 +206,8 @@ static void write_reg_spec (guint8 ** p, const gchar * name, guint8 reg_size);
 static void format_reg_name (gchar * name, gchar prefix, guint index);
 static void flush_waiting_events (ITraceRegion * region);
 static gboolean write_event (ITraceBuffer * buffer, const guint8 * event, gsize size);
+static void write_record (ITraceBuffer * buffer, const guint8 * record, gsize size);
+static void discard_oldest_records (ITraceBuffer * buffer, guint64 head, guint64 new_tail);
 static void copy_into_ring (guint8 * ring, guint64 capacity, guint64 position, const guint8 * data, gsize size);
 
 static void panic (ITraceSession * session, const char * format, ...);
@@ -179,6 +248,10 @@ itrace_session_new (ITraceRegion * region,
   session->region = region;
   session->end_address = end_address;
   session->modules = gum_module_map_new ();
+  g_mutex_init (&session->probe_lock);
+  session->probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
+  session->next_probe_id = 1;
+  session->blocks = g_hash_table_new_full (NULL, NULL, NULL, NULL);
 
   return session;
 }
@@ -186,8 +259,95 @@ itrace_session_new (ITraceRegion * region,
 void
 itrace_session_free (ITraceSession * session)
 {
+  g_hash_table_unref (session->blocks);
+  g_array_free (session->probes, TRUE);
+  g_mutex_clear (&session->probe_lock);
   g_object_unref (session->modules);
   g_free (session);
+}
+
+guint32
+itrace_session_add_sample (ITraceSession * session,
+                           GumAddress address,
+                           guint32 reg_index,
+                           gint64 offset,
+                           ITraceSampleSource source,
+                           ITraceSampleRead read,
+                           guint32 size)
+{
+  ITraceProbe probe = {
+    .address = address,
+    .kind = ITRACE_PROBE_SAMPLE,
+    .reg_index = reg_index,
+    .size = size,
+    .offset = offset,
+    .source = source,
+    .read = read,
+  };
+
+  g_mutex_lock (&session->probe_lock);
+  probe.id = session->next_probe_id++;
+
+  guint8 payload[32] = { 0, };
+  memcpy (payload, &address, 8);
+  memcpy (payload + 8, &probe.id, 4);
+  memcpy (payload + 12, &reg_index, 4);
+  memcpy (payload + 16, &offset, 8);
+  memcpy (payload + 24, &size, 4);
+  payload[28] = source;
+  payload[29] = read;
+  emit_event (session, ITRACE_EVENT_SAMPLE, payload, sizeof (payload));
+
+  g_array_append_val (session->probes, probe);
+  g_mutex_unlock (&session->probe_lock);
+
+  return probe.id;
+}
+
+gboolean
+itrace_session_remove_probe (ITraceSession * session,
+                             guint32 id,
+                             GumAddress * address)
+{
+  gboolean found = FALSE;
+
+  g_mutex_lock (&session->probe_lock);
+  GArray * probes = session->probes;
+  for (guint i = 0; i != probes->len && !found; i++)
+  {
+    const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
+    if (probe->id == id)
+    {
+      *address = probe->address;
+      g_array_remove_index (probes, i);
+      found = TRUE;
+    }
+  }
+  g_mutex_unlock (&session->probe_lock);
+
+  return found;
+}
+
+guint
+itrace_session_find_blocks (ITraceSession * session,
+                            GumAddress address,
+                            GumAddress * starts,
+                            guint capacity)
+{
+  guint n = 0;
+
+  g_mutex_lock (&session->probe_lock);
+  GHashTableIter iter;
+  gpointer start, end;
+  g_hash_table_iter_init (&iter, session->blocks);
+  while (n != capacity && g_hash_table_iter_next (&iter, &start, &end))
+  {
+    if (address >= GPOINTER_TO_SIZE (start) && address < GPOINTER_TO_SIZE (end))
+      starts[n++] = GPOINTER_TO_SIZE (start);
+  }
+  g_mutex_unlock (&session->probe_lock);
+
+  return n;
 }
 
 void
@@ -212,6 +372,7 @@ transform (GumStalkerIterator * iterator,
 #endif
 
   GArray * writes = g_array_new (FALSE, FALSE, sizeof (ITraceBlockWrite));
+  GArray * probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
 
   cs_insn * insn;
   while (gum_stalker_iterator_next (iterator, &insn))
@@ -219,14 +380,19 @@ transform (GumStalkerIterator * iterator,
     num_instructions++;
 
     gboolean is_first_in_block = num_instructions == 1;
-    gboolean is_last_in_block = ends_block (capstone, insn);
 
     if (is_first_in_block)
+    {
       block_address = insn->address;
 
-    if (session->state == ITRACE_STATE_CREATED)
+#if defined (HAVE_ARM64)
+      ITraceBlockWrite lr_write = { 0, 33 };
+      g_array_append_val (writes, lr_write);
+#endif
+    }
+
+    if (is_first_in_block && session->state == ITRACE_STATE_CREATED)
     {
-      session->state = ITRACE_STATE_STARTING;
       gum_stalker_iterator_put_callout (iterator, on_first_block_hit, session, NULL);
     }
 
@@ -234,6 +400,11 @@ transform (GumStalkerIterator * iterator,
     {
       gum_stalker_iterator_put_callout (iterator, on_end_instruction_hit, session, NULL);
     }
+
+    collect_probes (session, insn->address, probes);
+    put_samples (iterator, session, probes);
+
+    gboolean is_last_in_block = ends_block (capstone, insn);
 
     cs_regs regs_read, regs_written;
     uint8_t num_regs_read, num_regs_written;
@@ -269,21 +440,9 @@ transform (GumStalkerIterator * iterator,
       gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum,
           G_STRUCT_OFFSET (ITraceSession, pending_size), GUM_X86_RAX);
 
-      if (session->write_impl == 0)
-      {
-        gconstpointer after_write_impl = cw->code + 1;
-
-        gum_x86_writer_put_jmp_near_label (cw, after_write_impl);
-
-        session->write_impl = cw->pc;
-        emit_buffer_write_impl (cw);
-
-        gum_x86_writer_put_label (cw, after_write_impl);
-      }
-
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP,
           GUM_X86_RSP, -RED_ZONE_SIZE);
-      gum_x86_writer_put_call_address (cw, session->write_impl);
+      gum_x86_writer_put_call_address (cw, GUM_ADDRESS (itrace_write_impl));
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP,
           GUM_X86_RSP, RED_ZONE_SIZE);
 
@@ -302,8 +461,6 @@ transform (GumStalkerIterator * iterator,
     if (is_first_in_block)
     {
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_LR, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + 8);
-      ITraceBlockWrite lr_write = { insn->address - block_address, 33 };
-      g_array_append_val (writes, lr_write);
     }
 
     if (is_last_in_block)
@@ -326,20 +483,8 @@ transform (GumStalkerIterator * iterator,
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X27, log_buf_offset);
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X27, session_reg, G_STRUCT_OFFSET (ITraceSession, pending_size));
 
-      if (session->write_impl == 0 ||
-          !gum_arm64_writer_can_branch_directly_between (cw, cw->pc, session->write_impl))
-      {
-        gconstpointer after_write_impl = cw->code + 1;
-
-        gum_arm64_writer_put_b_label (cw, after_write_impl);
-
-        session->write_impl = cw->pc;
-        emit_buffer_write_impl (cw);
-
-        gum_arm64_writer_put_label (cw, after_write_impl);
-      }
-
-      gum_arm64_writer_put_bl_imm (cw, session->write_impl);
+      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X27, GUM_ADDRESS (itrace_write_impl));
+      gum_arm64_writer_put_blr_reg (cw, ARM64_REG_X27);
 
       gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X27, ARM64_REG_LR,
           session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs), GUM_INDEX_SIGNED_OFFSET);
@@ -489,6 +634,8 @@ transform (GumStalkerIterator * iterator,
 #endif
   GumAddress compiled_address = cw->pc - compiled_code_size;
 
+  remember_block (session, block_address, block_address + block_size);
+
   GumModule * m = gum_module_map_find (session->modules, block_address);
 
   const gchar * module_path = NULL;
@@ -559,6 +706,7 @@ transform (GumStalkerIterator * iterator,
 
   end_event (session);
 
+  g_array_free (probes, TRUE);
   g_array_free (writes, TRUE);
   g_free (name_buf);
 }
@@ -569,7 +717,7 @@ on_first_block_hit (GumCpuContext * cpu_context,
 {
   ITraceSession * session = user_data;
 
-  if (session->state != ITRACE_STATE_STARTING)
+  if (session->state != ITRACE_STATE_CREATED)
     return;
   session->state = ITRACE_STATE_STARTED;
 
@@ -653,6 +801,125 @@ on_end_instruction_hit (GumCpuContext * cpu_context,
   emit_event (session, ITRACE_EVENT_END, NULL, 0);
 
   on_end (session);
+}
+
+static void
+collect_probes (ITraceSession * session,
+                GumAddress address,
+                GArray * probes)
+{
+  g_array_set_size (probes, 0);
+
+  g_mutex_lock (&session->probe_lock);
+  GArray * all = session->probes;
+  for (guint i = 0; i != all->len; i++)
+  {
+    const ITraceProbe * probe = &g_array_index (all, ITraceProbe, i);
+    if (probe->address == address)
+      g_array_append_vals (probes, probe, 1);
+  }
+  g_mutex_unlock (&session->probe_lock);
+}
+
+static void
+put_samples (GumStalkerIterator * iterator,
+             ITraceSession * session,
+             GArray * probes)
+{
+  for (guint i = 0; i != probes->len; i++)
+  {
+    const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
+    if (probe->kind != ITRACE_PROBE_SAMPLE)
+      continue;
+
+    ITraceProbe * site = g_memdup2 (probe, sizeof (ITraceProbe));
+    site->session = session;
+    gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+  }
+}
+
+static void
+on_sample_hit (GumCpuContext * cpu_context,
+               gpointer user_data)
+{
+  const ITraceProbe * probe = user_data;
+
+  GumAddress address = ((guint64 *) cpu_context)[probe->reg_index] + probe->offset;
+  ITraceSampleStatus status = ITRACE_SAMPLE_COMPLETE;
+
+  if (probe->source == ITRACE_SAMPLE_SOURCE_INDIRECT)
+  {
+    GumAddress pointer;
+    if (gum_memory_read_into (GSIZE_TO_POINTER (address), sizeof (pointer), (guint8 *) &pointer) == sizeof (pointer))
+      address = gum_strip_code_address (pointer);
+    else
+      status = ITRACE_SAMPLE_POINTER_FAULT;
+  }
+
+  guint8 record[ITRACE_SAMPLE_HEADER_SIZE + ITRACE_SAMPLE_MAX_SIZE + 8];
+  gsize length = 0;
+  if (status == ITRACE_SAMPLE_COMPLETE)
+    length = read_sample_data (address, probe->size, probe->read, record + ITRACE_SAMPLE_HEADER_SIZE, &status);
+
+  gsize size = ITRACE_SAMPLE_HEADER_SIZE + ((length + 7) & ~(gsize) 7);
+  memset (record + ITRACE_SAMPLE_HEADER_SIZE + length, 0, size - ITRACE_SAMPLE_HEADER_SIZE - length);
+
+  guint64 header = ((guint64) (size | ITRACE_RECORD_KIND_SAMPLE) << ITRACE_RECORD_SIZE_SHIFT) | probe->id;
+  guint32 status_value = status;
+  guint32 length_value = length;
+  memcpy (record, &header, 8);
+  memcpy (record + 8, &address, 8);
+  memcpy (record + 16, &status_value, 4);
+  memcpy (record + 20, &length_value, 4);
+
+  write_record (probe->session->buffer, record, size);
+}
+
+static gsize
+read_sample_data (GumAddress address,
+                  gsize size,
+                  ITraceSampleRead read,
+                  guint8 * data,
+                  ITraceSampleStatus * status)
+{
+  gsize n = gum_memory_read_into (GSIZE_TO_POINTER (address), size, data);
+
+  if (read == ITRACE_SAMPLE_READ_CSTRING)
+  {
+    for (gsize i = 0; i != n; i++)
+    {
+      if (data[i] == 0)
+      {
+        *status = ITRACE_SAMPLE_COMPLETE;
+        return i;
+      }
+    }
+  }
+
+  if (n == 0)
+    *status = ITRACE_SAMPLE_FAULT;
+  else if (n != size || read == ITRACE_SAMPLE_READ_CSTRING)
+    *status = ITRACE_SAMPLE_TRUNCATED;
+  else
+    *status = ITRACE_SAMPLE_COMPLETE;
+
+  return n;
+}
+
+static void
+free_probe (ITraceProbe * probe)
+{
+  g_free (probe);
+}
+
+static void
+remember_block (ITraceSession * session,
+                GumAddress start,
+                GumAddress end)
+{
+  g_mutex_lock (&session->probe_lock);
+  g_hash_table_insert (session->blocks, GSIZE_TO_POINTER (start), GSIZE_TO_POINTER (end));
+  g_mutex_unlock (&session->probe_lock);
 }
 
 static gboolean
@@ -752,106 +1019,108 @@ register_to_full_size_register (x86_reg reg)
 }
 
 static void
-emit_buffer_write_impl (GumX86Writer * cw)
+contain_write_impl (void)
 {
-  static const guint8 write_impl[] = {
-    0x49, 0x89, 0x4f, 0x28,             /* mov [r15 + 0x28], rcx            */
-    0x49, 0x89, 0x57, 0x30,             /* mov [r15 + 0x30], rdx            */
-    0x49, 0x89, 0x77, 0x38,             /* mov [r15 + 0x38], rsi            */
-    0x49, 0x89, 0x7f, 0x40,             /* mov [r15 + 0x40], rdi            */
-    0x4d, 0x89, 0x47, 0x48,             /* mov [r15 + 0x48], r8             */
-    0x4d, 0x89, 0x4f, 0x50,             /* mov [r15 + 0x50], r9             */
-    0x4d, 0x89, 0x57, 0x58,             /* mov [r15 + 0x58], r10            */
-    0x4d, 0x89, 0x5f, 0x60,             /* mov [r15 + 0x60], r11            */
-    0x9f,                               /* lahf                             */
-    0x0f, 0x90, 0xc0,                   /* seto al                          */
-    0x49, 0x89, 0x47, 0x68,             /* mov [r15 + 0x68], rax            */
-    0x49, 0x8b, 0x3f,                   /* mov rdi, [r15]                   */
-    0x49, 0x8b, 0x4f, 0x08,             /* mov rcx, [r15 + 0x8]             */
-    0x48, 0x8b, 0x37,                   /* mov rsi, [rdi]                   */
-    0x4c, 0x8b, 0x47, 0x28,             /* mov r8, [rdi + 0x28]             */
-    0x4c, 0x8b, 0x4f, 0x40,             /* mov r9, [rdi + 0x40]             */
-    0x4c, 0x8d, 0x14, 0x0e,             /* lea r10, [rsi + rcx]             */
-    0x83, 0x7f, 0x38, 0x00,             /* cmp dword [rdi + 0x38], 0x0      */
-    0x0f, 0x85, 0x19, 0x00, 0x00, 0x00, /* jne drop_oldest                  */
-    0x4c, 0x89, 0xd0,                   /* mov rax, r10                     */
-    0x4c, 0x29, 0xc8,                   /* sub rax, r9                      */
-    0x4c, 0x39, 0xc0,                   /* cmp rax, r8                      */
-    0x0f, 0x86, 0x4b, 0x00, 0x00, 0x00, /* jbe copy                         */
-    0x48, 0x83, 0x47, 0x10, 0x01,       /* add [rdi + 0x10], 0x1            */
-    0xe9, 0xa9, 0x00, 0x00, 0x00,       /* jmp beach                        */
+  __asm__ volatile (
+    ".globl itrace_write_impl\\n"
+    ".globl _itrace_write_impl\\n"
+    "itrace_write_impl:\\n"
+    "_itrace_write_impl:\\n"
+    ".byte 0x49, 0x89, 0x4f, 0x28\\n"             /* mov [r15 + 0x28], rcx            */
+    ".byte 0x49, 0x89, 0x57, 0x30\\n"             /* mov [r15 + 0x30], rdx            */
+    ".byte 0x49, 0x89, 0x77, 0x38\\n"             /* mov [r15 + 0x38], rsi            */
+    ".byte 0x49, 0x89, 0x7f, 0x40\\n"             /* mov [r15 + 0x40], rdi            */
+    ".byte 0x4d, 0x89, 0x47, 0x48\\n"             /* mov [r15 + 0x48], r8             */
+    ".byte 0x4d, 0x89, 0x4f, 0x50\\n"             /* mov [r15 + 0x50], r9             */
+    ".byte 0x4d, 0x89, 0x57, 0x58\\n"             /* mov [r15 + 0x58], r10            */
+    ".byte 0x4d, 0x89, 0x5f, 0x60\\n"             /* mov [r15 + 0x60], r11            */
+    ".byte 0x9f\\n"                               /* lahf                             */
+    ".byte 0x0f, 0x90, 0xc0\\n"                   /* seto al                          */
+    ".byte 0x49, 0x89, 0x47, 0x68\\n"             /* mov [r15 + 0x68], rax            */
+    ".byte 0x49, 0x8b, 0x3f\\n"                   /* mov rdi, [r15]                   */
+    ".byte 0x49, 0x8b, 0x4f, 0x08\\n"             /* mov rcx, [r15 + 0x8]             */
+    ".byte 0x48, 0x8b, 0x37\\n"                   /* mov rsi, [rdi]                   */
+    ".byte 0x4c, 0x8b, 0x47, 0x28\\n"             /* mov r8, [rdi + 0x28]             */
+    ".byte 0x4c, 0x8b, 0x4f, 0x40\\n"             /* mov r9, [rdi + 0x40]             */
+    ".byte 0x4c, 0x8d, 0x14, 0x0e\\n"             /* lea r10, [rsi + rcx]             */
+    ".byte 0x83, 0x7f, 0x38, 0x00\\n"             /* cmp dword [rdi + 0x38], 0x0      */
+    ".byte 0x0f, 0x85, 0x19, 0x00, 0x00, 0x00\\n" /* jne drop_oldest                  */
+    ".byte 0x4c, 0x89, 0xd0\\n"                   /* mov rax, r10                     */
+    ".byte 0x4c, 0x29, 0xc8\\n"                   /* sub rax, r9                      */
+    ".byte 0x4c, 0x39, 0xc0\\n"                   /* cmp rax, r8                      */
+    ".byte 0x0f, 0x86, 0x4b, 0x00, 0x00, 0x00\\n" /* jbe copy                         */
+    ".byte 0x48, 0x83, 0x47, 0x10, 0x01\\n"       /* add [rdi + 0x10], 0x1            */
+    ".byte 0xe9, 0xa9, 0x00, 0x00, 0x00\\n"       /* jmp beach                        */
     /* drop_oldest: */
-    0x48, 0x8b, 0x47, 0x08,             /* mov rax, [rdi + 0x8]             */
-    0x4c, 0x39, 0xc8,                   /* cmp rax, r9                      */
-    0x4c, 0x0f, 0x47, 0xc8,             /* cmova r9, rax                    */
+    ".byte 0x48, 0x8b, 0x47, 0x08\\n"             /* mov rax, [rdi + 0x8]             */
+    ".byte 0x4c, 0x39, 0xc8\\n"                   /* cmp rax, r9                      */
+    ".byte 0x4c, 0x0f, 0x47, 0xc8\\n"             /* cmova r9, rax                    */
     /* make_room: */
-    0x4c, 0x89, 0xd0,                   /* mov rax, r10                     */
-    0x4c, 0x29, 0xc8,                   /* sub rax, r9                      */
-    0x4c, 0x39, 0xc0,                   /* cmp rax, r8                      */
-    0x0f, 0x86, 0x23, 0x00, 0x00, 0x00, /* jbe room_made                    */
-    0x4c, 0x89, 0xc8,                   /* mov rax, r9                      */
-    0x31, 0xd2,                         /* xor edx, edx                     */
-    0x49, 0xf7, 0xf0,                   /* div r8                           */
-    0x48, 0x8b, 0x84, 0x17, 0x80, 0x00, /* mov rax, [rdi + rdx + 0x80]      */
-    0x00, 0x00,
-    0x48, 0xc1, 0xe8, 0x30,             /* shr rax, 0x30                    */
-    0x25, 0xf8, 0xff, 0x00, 0x00,       /* and eax, 0xfff8                  */
-    0x49, 0x01, 0xc1,                   /* add r9, rax                      */
-    0x48, 0x83, 0x47, 0x10, 0x01,       /* add [rdi + 0x10], 0x1            */
-    0xeb, 0xce,                         /* jmp make_room                    */
+    ".byte 0x4c, 0x89, 0xd0\\n"                   /* mov rax, r10                     */
+    ".byte 0x4c, 0x29, 0xc8\\n"                   /* sub rax, r9                      */
+    ".byte 0x4c, 0x39, 0xc0\\n"                   /* cmp rax, r8                      */
+    ".byte 0x0f, 0x86, 0x23, 0x00, 0x00, 0x00\\n" /* jbe room_made                    */
+    ".byte 0x4c, 0x89, 0xc8\\n"                   /* mov rax, r9                      */
+    ".byte 0x31, 0xd2\\n"                         /* xor edx, edx                     */
+    ".byte 0x49, 0xf7, 0xf0\\n"                   /* div r8                           */
+    ".byte 0x48, 0x8b, 0x84, 0x17, 0x80, 0x00\\n" /* mov rax, [rdi + rdx + 0x80]      */
+    ".byte 0x00, 0x00\\n"
+    ".byte 0x48, 0xc1, 0xe8, 0x30\\n"             /* shr rax, 0x30                    */
+    ".byte 0x25, 0xf8, 0xff, 0x00, 0x00\\n"       /* and eax, 0xfff8                  */
+    ".byte 0x49, 0x01, 0xc1\\n"                   /* add r9, rax                      */
+    ".byte 0x48, 0x83, 0x47, 0x10, 0x01\\n"       /* add [rdi + 0x10], 0x1            */
+    ".byte 0xeb, 0xce\\n"                         /* jmp make_room                    */
     /* room_made: */
-    0x4c, 0x89, 0x4f, 0x08,             /* mov [rdi + 0x8], r9              */
+    ".byte 0x4c, 0x89, 0x4f, 0x08\\n"             /* mov [rdi + 0x8], r9              */
     /* copy: */
-    0x48, 0x89, 0xf0,                   /* mov rax, rsi                     */
-    0x31, 0xd2,                         /* xor edx, edx                     */
-    0x49, 0xf7, 0xf0,                   /* div r8                           */
-    0x4d, 0x8d, 0x4f, 0x70,             /* lea r9, [r15 + 0x70]             */
-    0x4c, 0x89, 0xc0,                   /* mov rax, r8                      */
-    0x48, 0x29, 0xd0,                   /* sub rax, rdx                     */
-    0x48, 0x39, 0xc1,                   /* cmp rcx, rax                     */
-    0x48, 0x0f, 0x42, 0xc1,             /* cmovb rax, rcx                   */
-    0x48, 0x8d, 0x94, 0x17, 0x80, 0x00, /* lea rdx, [rdi + rdx + 0x80]      */
-    0x00, 0x00,
-    0x48, 0x29, 0xc1,                   /* sub rcx, rax                     */
+    ".byte 0x48, 0x89, 0xf0\\n"                   /* mov rax, rsi                     */
+    ".byte 0x31, 0xd2\\n"                         /* xor edx, edx                     */
+    ".byte 0x49, 0xf7, 0xf0\\n"                   /* div r8                           */
+    ".byte 0x4d, 0x8d, 0x4f, 0x70\\n"             /* lea r9, [r15 + 0x70]             */
+    ".byte 0x4c, 0x89, 0xc0\\n"                   /* mov rax, r8                      */
+    ".byte 0x48, 0x29, 0xd0\\n"                   /* sub rax, rdx                     */
+    ".byte 0x48, 0x39, 0xc1\\n"                   /* cmp rcx, rax                     */
+    ".byte 0x48, 0x0f, 0x42, 0xc1\\n"             /* cmovb rax, rcx                   */
+    ".byte 0x48, 0x8d, 0x94, 0x17, 0x80, 0x00\\n" /* lea rdx, [rdi + rdx + 0x80]      */
+    ".byte 0x00, 0x00\\n"
+    ".byte 0x48, 0x29, 0xc1\\n"                   /* sub rcx, rax                     */
     /* copy_first: */
-    0x48, 0x85, 0xc0,                   /* test rax, rax                    */
-    0x0f, 0x84, 0x14, 0x00, 0x00, 0x00, /* je copy_second                   */
-    0x4d, 0x8b, 0x19,                   /* mov r11, [r9]                    */
-    0x4c, 0x89, 0x1a,                   /* mov [rdx], r11                   */
-    0x49, 0x83, 0xc1, 0x08,             /* add r9, 0x8                      */
-    0x48, 0x83, 0xc2, 0x08,             /* add rdx, 0x8                     */
-    0x48, 0x83, 0xe8, 0x08,             /* sub rax, 0x8                     */
-    0xeb, 0xe3,                         /* jmp copy_first                   */
+    ".byte 0x48, 0x85, 0xc0\\n"                   /* test rax, rax                    */
+    ".byte 0x0f, 0x84, 0x14, 0x00, 0x00, 0x00\\n" /* je copy_second                   */
+    ".byte 0x4d, 0x8b, 0x19\\n"                   /* mov r11, [r9]                    */
+    ".byte 0x4c, 0x89, 0x1a\\n"                   /* mov [rdx], r11                   */
+    ".byte 0x49, 0x83, 0xc1, 0x08\\n"             /* add r9, 0x8                      */
+    ".byte 0x48, 0x83, 0xc2, 0x08\\n"             /* add rdx, 0x8                     */
+    ".byte 0x48, 0x83, 0xe8, 0x08\\n"             /* sub rax, 0x8                     */
+    ".byte 0xeb, 0xe3\\n"                         /* jmp copy_first                   */
     /* copy_second: */
-    0x48, 0x8d, 0x97, 0x80, 0x00, 0x00, /* lea rdx, [rdi + 0x80]            */
-    0x00,
+    ".byte 0x48, 0x8d, 0x97, 0x80, 0x00, 0x00\\n" /* lea rdx, [rdi + 0x80]            */
+    ".byte 0x00\\n"
     /* copy_second_loop: */
-    0x48, 0x85, 0xc9,                   /* test rcx, rcx                    */
-    0x0f, 0x84, 0x14, 0x00, 0x00, 0x00, /* je publish                       */
-    0x4d, 0x8b, 0x19,                   /* mov r11, [r9]                    */
-    0x4c, 0x89, 0x1a,                   /* mov [rdx], r11                   */
-    0x49, 0x83, 0xc1, 0x08,             /* add r9, 0x8                      */
-    0x48, 0x83, 0xc2, 0x08,             /* add rdx, 0x8                     */
-    0x48, 0x83, 0xe9, 0x08,             /* sub rcx, 0x8                     */
-    0xeb, 0xe3,                         /* jmp copy_second_loop             */
+    ".byte 0x48, 0x85, 0xc9\\n"                   /* test rcx, rcx                    */
+    ".byte 0x0f, 0x84, 0x14, 0x00, 0x00, 0x00\\n" /* je publish                       */
+    ".byte 0x4d, 0x8b, 0x19\\n"                   /* mov r11, [r9]                    */
+    ".byte 0x4c, 0x89, 0x1a\\n"                   /* mov [rdx], r11                   */
+    ".byte 0x49, 0x83, 0xc1, 0x08\\n"             /* add r9, 0x8                      */
+    ".byte 0x48, 0x83, 0xc2, 0x08\\n"             /* add rdx, 0x8                     */
+    ".byte 0x48, 0x83, 0xe9, 0x08\\n"             /* sub rcx, 0x8                     */
+    ".byte 0xeb, 0xe3\\n"                         /* jmp copy_second_loop             */
     /* publish: */
-    0x4c, 0x89, 0x17,                   /* mov [rdi], r10                   */
+    ".byte 0x4c, 0x89, 0x17\\n"                   /* mov [rdi], r10                   */
     /* beach: */
-    0x49, 0x8b, 0x47, 0x68,             /* mov rax, [r15 + 0x68]            */
-    0x04, 0x7f,                         /* add al, 0x7f                     */
-    0x9e,                               /* sahf                             */
-    0x4d, 0x8b, 0x5f, 0x60,             /* mov r11, [r15 + 0x60]            */
-    0x4d, 0x8b, 0x57, 0x58,             /* mov r10, [r15 + 0x58]            */
-    0x4d, 0x8b, 0x4f, 0x50,             /* mov r9, [r15 + 0x50]             */
-    0x4d, 0x8b, 0x47, 0x48,             /* mov r8, [r15 + 0x48]             */
-    0x49, 0x8b, 0x7f, 0x40,             /* mov rdi, [r15 + 0x40]            */
-    0x49, 0x8b, 0x77, 0x38,             /* mov rsi, [r15 + 0x38]            */
-    0x49, 0x8b, 0x57, 0x30,             /* mov rdx, [r15 + 0x30]            */
-    0x49, 0x8b, 0x4f, 0x28,             /* mov rcx, [r15 + 0x28]            */
-    0xc3,                               /* ret                              */
-  };
-
-  gum_x86_writer_put_bytes (cw, write_impl, sizeof (write_impl));
+    ".byte 0x49, 0x8b, 0x47, 0x68\\n"             /* mov rax, [r15 + 0x68]            */
+    ".byte 0x04, 0x7f\\n"                         /* add al, 0x7f                     */
+    ".byte 0x9e\\n"                               /* sahf                             */
+    ".byte 0x4d, 0x8b, 0x5f, 0x60\\n"             /* mov r11, [r15 + 0x60]            */
+    ".byte 0x4d, 0x8b, 0x57, 0x58\\n"             /* mov r10, [r15 + 0x58]            */
+    ".byte 0x4d, 0x8b, 0x4f, 0x50\\n"             /* mov r9, [r15 + 0x50]             */
+    ".byte 0x4d, 0x8b, 0x47, 0x48\\n"             /* mov r8, [r15 + 0x48]             */
+    ".byte 0x49, 0x8b, 0x7f, 0x40\\n"             /* mov rdi, [r15 + 0x40]            */
+    ".byte 0x49, 0x8b, 0x77, 0x38\\n"             /* mov rsi, [r15 + 0x38]            */
+    ".byte 0x49, 0x8b, 0x57, 0x30\\n"             /* mov rdx, [r15 + 0x30]            */
+    ".byte 0x49, 0x8b, 0x4f, 0x28\\n"             /* mov rcx, [r15 + 0x28]            */
+    ".byte 0xc3\\n"                               /* ret                              */
+  );
 }
 
 #elif defined (HAVE_ARM64)
@@ -896,93 +1165,95 @@ register_to_full_size_register (arm64_reg reg)
 }
 
 static void
-emit_buffer_write_impl (GumArm64Writer * cw)
+contain_write_impl (void)
 {
-  static const guint32 write_impl[] = {
-    0xa9028780U, /* stp x0, x1, [x28, 0x28]     */
-    0xa9038f82U, /* stp x2, x3, [x28, 0x38]     */
-    0xa9049784U, /* stp x4, x5, [x28, 0x48]     */
-    0xa9059f86U, /* stp x6, x7, [x28, 0x58]     */
-    0xd53b4207U, /* mrs x7, nzcv                */
-    0xf9003787U, /* str x7, [x28, 0x68]         */
-    0xf9400380U, /* ldr x0, [x28]               */
-    0xf9400781U, /* ldr x1, [x28, 0x8]          */
-    0xf9400002U, /* ldr x2, [x0]                */
-    0xf9401403U, /* ldr x3, [x0, 0x28]          */
-    0x91010004U, /* add x4, x0, 0x40            */
-    0xc8dffc84U, /* ldar x4, [x4]               */
-    0xb9403805U, /* ldr w5, [x0, 0x38]          */
-    0x8b010047U, /* add x7, x2, x1              */
-    0x35000105U, /* cbnz w5, drop_oldest        */
-    0xcb0400e5U, /* sub x5, x7, x4              */
-    0xeb0300bfU, /* cmp x5, x3                  */
-    0x54000369U, /* b.ls copy                   */
-    0xf9400805U, /* ldr x5, [x0, 0x10]          */
-    0x910004a5U, /* add x5, x5, 0x1             */
-    0xf9000805U, /* str x5, [x0, 0x10]          */
-    0x1400002cU, /* b beach                     */
+  __asm__ volatile (
+    ".globl itrace_write_impl\\n"
+    ".globl _itrace_write_impl\\n"
+    "itrace_write_impl:\\n"
+    "_itrace_write_impl:\\n"
+    ".int 0xa9028780\\n"                          /* stp x0, x1, [x28, 0x28]     */
+    ".int 0xa9038f82\\n"                          /* stp x2, x3, [x28, 0x38]     */
+    ".int 0xa9049784\\n"                          /* stp x4, x5, [x28, 0x48]     */
+    ".int 0xa9059f86\\n"                          /* stp x6, x7, [x28, 0x58]     */
+    ".int 0xd53b4207\\n"                          /* mrs x7, nzcv                */
+    ".int 0xf9003787\\n"                          /* str x7, [x28, 0x68]         */
+    ".int 0xf9400380\\n"                          /* ldr x0, [x28]               */
+    ".int 0xf9400781\\n"                          /* ldr x1, [x28, 0x8]          */
+    ".int 0xf9400002\\n"                          /* ldr x2, [x0]                */
+    ".int 0xf9401403\\n"                          /* ldr x3, [x0, 0x28]          */
+    ".int 0x91010004\\n"                          /* add x4, x0, 0x40            */
+    ".int 0xc8dffc84\\n"                          /* ldar x4, [x4]               */
+    ".int 0xb9403805\\n"                          /* ldr w5, [x0, 0x38]          */
+    ".int 0x8b010047\\n"                          /* add x7, x2, x1              */
+    ".int 0x35000105\\n"                          /* cbnz w5, drop_oldest        */
+    ".int 0xcb0400e5\\n"                          /* sub x5, x7, x4              */
+    ".int 0xeb0300bf\\n"                          /* cmp x5, x3                  */
+    ".int 0x54000369\\n"                          /* b.ls copy                   */
+    ".int 0xf9400805\\n"                          /* ldr x5, [x0, 0x10]          */
+    ".int 0x910004a5\\n"                          /* add x5, x5, 0x1             */
+    ".int 0xf9000805\\n"                          /* str x5, [x0, 0x10]          */
+    ".int 0x1400002c\\n"                          /* b beach                     */
     /* drop_oldest: */
-    0xf9400405U, /* ldr x5, [x0, 0x8]           */
-    0xeb0400bfU, /* cmp x5, x4                  */
-    0x9a8480a4U, /* csel x4, x5, x4, hi         */
-    0xd280001bU, /* mov x27, 0x0                */
+    ".int 0xf9400405\\n"                          /* ldr x5, [x0, 0x8]           */
+    ".int 0xeb0400bf\\n"                          /* cmp x5, x4                  */
+    ".int 0x9a8480a4\\n"                          /* csel x4, x5, x4, hi         */
+    ".int 0xd280001b\\n"                          /* mov x27, 0x0                */
     /* make_room: */
-    0xcb0400e5U, /* sub x5, x7, x4              */
-    0xeb0300bfU, /* cmp x5, x3                  */
-    0x54000149U, /* b.ls room_made              */
-    0x9ac30885U, /* udiv x5, x4, x3             */
-    0x9b0390a5U, /* msub x5, x5, x3, x4         */
-    0x8b050005U, /* add x5, x0, x5              */
-    0xf94040a5U, /* ldr x5, [x5, 0x80]          */
-    0xd370fca5U, /* lsr x5, x5, 48              */
-    0x927d30a5U, /* and x5, x5, 0xfff8          */
-    0x8b050084U, /* add x4, x4, x5              */
-    0x9100077bU, /* add x27, x27, 0x1           */
-    0x17fffff5U, /* b make_room                 */
+    ".int 0xcb0400e5\\n"                          /* sub x5, x7, x4              */
+    ".int 0xeb0300bf\\n"                          /* cmp x5, x3                  */
+    ".int 0x54000149\\n"                          /* b.ls room_made              */
+    ".int 0x9ac30885\\n"                          /* udiv x5, x4, x3             */
+    ".int 0x9b0390a5\\n"                          /* msub x5, x5, x3, x4         */
+    ".int 0x8b050005\\n"                          /* add x5, x0, x5              */
+    ".int 0xf94040a5\\n"                          /* ldr x5, [x5, 0x80]          */
+    ".int 0xd370fca5\\n"                          /* lsr x5, x5, 48              */
+    ".int 0x927d30a5\\n"                          /* and x5, x5, 0xfff8          */
+    ".int 0x8b050084\\n"                          /* add x4, x4, x5              */
+    ".int 0x9100077b\\n"                          /* add x27, x27, 0x1           */
+    ".int 0x17fffff5\\n"                          /* b make_room                 */
     /* room_made: */
-    0xb40000dbU, /* cbz x27, copy               */
-    0xf9400805U, /* ldr x5, [x0, 0x10]          */
-    0x8b1b00a5U, /* add x5, x5, x27             */
-    0xf9000805U, /* str x5, [x0, 0x10]          */
-    0xf9000404U, /* str x4, [x0, 0x8]           */
-    0xd5033bbfU, /* dmb ish                     */
+    ".int 0xb40000db\\n"                          /* cbz x27, copy               */
+    ".int 0xf9400805\\n"                          /* ldr x5, [x0, 0x10]          */
+    ".int 0x8b1b00a5\\n"                          /* add x5, x5, x27             */
+    ".int 0xf9000805\\n"                          /* str x5, [x0, 0x10]          */
+    ".int 0xf9000404\\n"                          /* str x4, [x0, 0x8]           */
+    ".int 0xd5033bbf\\n"                          /* dmb ish                     */
     /* copy: */
-    0x9ac30845U, /* udiv x5, x2, x3             */
-    0x9b0388a5U, /* msub x5, x5, x3, x2         */
-    0x9101c384U, /* add x4, x28, 0x70           */
-    0xcb050066U, /* sub x6, x3, x5              */
-    0xeb06003fU, /* cmp x1, x6                  */
-    0x9a869026U, /* csel x6, x1, x6, ls         */
-    0x8b050005U, /* add x5, x0, x5              */
-    0x910200a5U, /* add x5, x5, 0x80            */
+    ".int 0x9ac30845\\n"                          /* udiv x5, x2, x3             */
+    ".int 0x9b0388a5\\n"                          /* msub x5, x5, x3, x2         */
+    ".int 0x9101c384\\n"                          /* add x4, x28, 0x70           */
+    ".int 0xcb050066\\n"                          /* sub x6, x3, x5              */
+    ".int 0xeb06003f\\n"                          /* cmp x1, x6                  */
+    ".int 0x9a869026\\n"                          /* csel x6, x1, x6, ls         */
+    ".int 0x8b050005\\n"                          /* add x5, x0, x5              */
+    ".int 0x910200a5\\n"                          /* add x5, x5, 0x80            */
     /* copy_first: */
-    0xb40000c6U, /* cbz x6, copy_second         */
-    0xf840849bU, /* ldr x27, [x4], 0x8          */
-    0xf80084bbU, /* str x27, [x5], 0x8          */
-    0xd10020c6U, /* sub x6, x6, 0x8             */
-    0xd1002021U, /* sub x1, x1, 0x8             */
-    0x17fffffbU, /* b copy_first                */
+    ".int 0xb40000c6\\n"                          /* cbz x6, copy_second         */
+    ".int 0xf840849b\\n"                          /* ldr x27, [x4], 0x8          */
+    ".int 0xf80084bb\\n"                          /* str x27, [x5], 0x8          */
+    ".int 0xd10020c6\\n"                          /* sub x6, x6, 0x8             */
+    ".int 0xd1002021\\n"                          /* sub x1, x1, 0x8             */
+    ".int 0x17fffffb\\n"                          /* b copy_first                */
     /* copy_second: */
-    0x91020005U, /* add x5, x0, 0x80            */
+    ".int 0x91020005\\n"                          /* add x5, x0, 0x80            */
     /* copy_second_loop: */
-    0xb40000a1U, /* cbz x1, publish             */
-    0xf840849bU, /* ldr x27, [x4], 0x8          */
-    0xf80084bbU, /* str x27, [x5], 0x8          */
-    0xd1002021U, /* sub x1, x1, 0x8             */
-    0x17fffffcU, /* b copy_second_loop          */
+    ".int 0xb40000a1\\n"                          /* cbz x1, publish             */
+    ".int 0xf840849b\\n"                          /* ldr x27, [x4], 0x8          */
+    ".int 0xf80084bb\\n"                          /* str x27, [x5], 0x8          */
+    ".int 0xd1002021\\n"                          /* sub x1, x1, 0x8             */
+    ".int 0x17fffffc\\n"                          /* b copy_second_loop          */
     /* publish: */
-    0xc89ffc07U, /* stlr x7, [x0]               */
+    ".int 0xc89ffc07\\n"                          /* stlr x7, [x0]               */
     /* beach: */
-    0xf9403787U, /* ldr x7, [x28, 0x68]         */
-    0xd51b4207U, /* msr nzcv, x7                */
-    0xa9459f86U, /* ldp x6, x7, [x28, 0x58]     */
-    0xa9449784U, /* ldp x4, x5, [x28, 0x48]     */
-    0xa9438f82U, /* ldp x2, x3, [x28, 0x38]     */
-    0xa9428780U, /* ldp x0, x1, [x28, 0x28]     */
-    0xd65f03c0U, /* ret                         */
-  };
-
-  gum_arm64_writer_put_bytes (cw, (const guint8 *) write_impl, sizeof (write_impl));
+    ".int 0xf9403787\\n"                          /* ldr x7, [x28, 0x68]         */
+    ".int 0xd51b4207\\n"                          /* msr nzcv, x7                */
+    ".int 0xa9459f86\\n"                          /* ldp x6, x7, [x28, 0x58]     */
+    ".int 0xa9449784\\n"                          /* ldp x4, x5, [x28, 0x48]     */
+    ".int 0xa9438f82\\n"                          /* ldp x2, x3, [x28, 0x38]     */
+    ".int 0xa9428780\\n"                          /* ldp x0, x1, [x28, 0x28]     */
+    ".int 0xd65f03c0\\n"                          /* ret                         */
+  );
 }
 
 static void
@@ -1139,6 +1410,59 @@ write_event (ITraceBuffer * buffer,
   *(volatile guint64 *) &buffer->event_tail = tail + size;
 
   return TRUE;
+}
+
+static void
+write_record (ITraceBuffer * buffer,
+              const guint8 * record,
+              gsize size)
+{
+  guint64 tail = buffer->tail;
+  guint64 head = *(volatile guint64 *) &buffer->head;
+  memory_barrier ();
+  guint64 new_tail = tail + size;
+
+  if (buffer->overrun == ITRACE_OVERRUN_DROP_NEWEST)
+  {
+    if (new_tail - head > buffer->capacity)
+    {
+      buffer->lost++;
+      return;
+    }
+  }
+  else
+  {
+    discard_oldest_records (buffer, head, new_tail);
+  }
+
+  copy_into_ring (buffer->data, buffer->capacity, tail, record, size);
+
+  memory_barrier ();
+  *(volatile guint64 *) &buffer->tail = new_tail;
+}
+
+static void
+discard_oldest_records (ITraceBuffer * buffer,
+                        guint64 head,
+                        guint64 new_tail)
+{
+  guint64 oldest = MAX (head, buffer->oldest);
+  guint64 num_discarded = 0;
+
+  while (new_tail - oldest > buffer->capacity)
+  {
+    guint64 header;
+    memcpy (&header, buffer->data + oldest % buffer->capacity, 8);
+    oldest += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
+    num_discarded++;
+  }
+
+  if (num_discarded == 0)
+    return;
+
+  buffer->lost += num_discarded;
+  *(volatile guint64 *) &buffer->oldest = oldest;
+  memory_barrier ();
 }
 
 static void
