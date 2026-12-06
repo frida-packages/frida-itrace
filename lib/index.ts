@@ -489,36 +489,66 @@ export class TraceBuffer {
 
         const api = getDarwinApi();
         const self = api.mach_task_self();
+        const task = taskForTarget(pid);
 
-        const taskBuf = Memory.alloc(4);
-        checkKernResult("task_for_pid", api.task_for_pid(self, pid, taskBuf));
+        const targetAddress = Memory.alloc(8 + 4 + 4);
+        const curProtection = targetAddress.add(8);
+        const maxProtection = curProtection.add(4);
+        checkKernResult("mach_vm_remap",
+            api.mach_vm_remap(
+                self,
+                targetAddress,
+                regionSize,
+                0,
+                VM_FLAGS_ANYWHERE,
+                task,
+                uint64(regionBase),
+                0,
+                curProtection,
+                maxProtection,
+                VM_INHERIT_NONE));
+        const localRegionBase = ptr(targetAddress.readU64().toString());
 
-        const task = taskBuf.readU32();
-        try {
-            const targetAddress = Memory.alloc(8 + 4 + 4);
-            const curProtection = targetAddress.add(8);
-            const maxProtection = curProtection.add(4);
-            checkKernResult("mach_vm_remap",
-                api.mach_vm_remap(
-                    self,
-                    targetAddress,
-                    regionSize,
-                    0,
-                    VM_FLAGS_ANYWHERE,
-                    task,
-                    uint64(regionBase),
-                    0,
-                    curProtection,
-                    maxProtection,
-                    VM_INHERIT_NONE));
-            const localRegionBase = ptr(targetAddress.readU64().toString());
-
-            return new TraceBuffer(localRegionBase, regionSize,
-                deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
-        } finally {
-            api.mach_port_deallocate(self, task);
-        }
+        return new TraceBuffer(localRegionBase, regionSize,
+            deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
     }
+
+    /**
+     * Releases the target's control port cached by open(). Call it once the
+     * target is gone, so the port is not held and its pid not taken for a later
+     * process that reuses it.
+     */
+    static forgetTarget(pid: number): void {
+        if (Process.platform !== "darwin") {
+            return;
+        }
+        const task = darwinTargetPorts.get(pid);
+        if (task === undefined) {
+            return;
+        }
+        darwinTargetPorts.delete(pid);
+        const api = getDarwinApi();
+        api.mach_port_deallocate(api.mach_task_self(), task);
+    }
+}
+
+// task_for_pid is permitted only early in a target's life — while it is held at
+// launch — and is refused once the target hardens or begins to exit. A buffer
+// armed after that would be unmappable, so the control port taken for the first
+// buffer is kept and reused for the rest, until forgetTarget() lets it go.
+const darwinTargetPorts = new Map<number, number>();
+
+function taskForTarget(pid: number): number {
+    const cached = darwinTargetPorts.get(pid);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const api = getDarwinApi();
+    const taskBuf = Memory.alloc(4);
+    checkKernResult("task_for_pid", api.task_for_pid(api.mach_task_self(), pid, taskBuf));
+    const task = taskBuf.readU32();
+    darwinTargetPorts.set(pid, task);
+    return task;
 }
 
 export interface TraceBufferConfig {
