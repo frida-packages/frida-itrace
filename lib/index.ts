@@ -337,8 +337,9 @@ export interface SetRegisterPatchSpec {
 }
 
 /**
- * Leaves the instruction out. Not an unconditional branch or a return,
- * which have nowhere to go on to.
+ * Leaves the instruction out, falling through to the next one. A call is
+ * skippable, which is how a call is suppressed. Not an unconditional branch or
+ * a return, which have nowhere to fall through to.
  */
 export interface SkipPatchSpec {
     type: "skip";
@@ -735,8 +736,9 @@ function checkPatchable(spec: PatchSpec) {
             break;
         }
         case "skip":
-            if (groups.includes("return") || groups.includes("ret") || (groups.includes("jump") && !isConditionalBranch)) {
-                throw new Error(`cannot skip ${insn}: it has nowhere to go on to`);
+            if (groups.includes("return") || groups.includes("ret") ||
+                    (groups.includes("jump") && !isConditionalBranch && !groups.includes("call"))) {
+                throw new Error(`cannot skip ${insn}: it has nowhere to fall through to`);
             }
             break;
         case "branch":
