@@ -37,6 +37,7 @@ const PATCH_KINDS: PatchSpec["type"][] = ["set-register", "skip", "branch", "cal
 const BRANCH_OUTCOMES: BranchOutcome[] = ["not-taken", "taken"];
 const SCOPE_SELECTIONS: ScopeSelection[] = ["include", "exclude"];
 const SCOPE_EXECUTIONS: ScopeExecution[] = ["followed", "native"];
+const REGISTER_RECORDINGS: RegisterRecording[] = ["all", "syscalls"];
 const ADDRESS_SPACE_END = 2 ** 48;
 
 const getBackend = memoize(_getBackend);
@@ -78,7 +79,8 @@ export class TraceSession {
         const api = getBackendApi();
 
         const endAddress = (strategy.type === "range") ? strategy.end : NULL;
-        this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress), buffer);
+        const registers = REGISTER_RECORDINGS.indexOf(options.registers ?? "all");
+        this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress, registers), buffer);
 
         if (options.scope !== undefined) {
             this.#applyScope(options.scope);
@@ -289,6 +291,14 @@ export interface TraceSessionOptions {
      */
     scope?: TraceScope;
 
+    /**
+     * Which register values the trace records: every one that traced code
+     * writes (`all`, the default), or only those a syscall is made with and
+     * returns, plus the stack pointer at calls and returns (`syscalls`), which
+     * leaves most blocks' records their address alone.
+     */
+    registers?: RegisterRecording;
+
     samples?: SampleSpec[];
     patches?: PatchSpec[];
 }
@@ -304,6 +314,8 @@ export type TraceScope = (
      */
     execution?: ScopeExecution;
 };
+
+export type RegisterRecording = "all" | "syscalls";
 
 export type ScopeSelection = "include" | "exclude";
 
@@ -806,7 +818,7 @@ function _getBackend(): CModule {
 interface BackendApi {
     itrace_region_new(buffer: NativePointer, size: number): NativePointer;
     itrace_region_free(region: NativePointer): void;
-    itrace_session_new(region: NativePointer, endAddress: NativePointer): NativePointer;
+    itrace_session_new(region: NativePointer, endAddress: NativePointer, registers: number): NativePointer;
     itrace_session_free(session: NativePointer): void;
     itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
         count: number): void;
@@ -828,7 +840,7 @@ function _getBackendApi(): BackendApi {
     return {
         itrace_region_new: new NF(cm.itrace_region_new, "pointer", ["pointer", "size_t"], nativeOpts),
         itrace_region_free: new NF(cm.itrace_region_free, "void", ["pointer"], nativeOpts),
-        itrace_session_new: new NF(cm.itrace_session_new, "pointer", ["pointer", "pointer"], nativeOpts),
+        itrace_session_new: new NF(cm.itrace_session_new, "pointer", ["pointer", "pointer", "uint"], nativeOpts),
         itrace_session_free: new NF(cm.itrace_session_free, "void", ["pointer"], nativeOpts),
         itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
             ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),

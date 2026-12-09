@@ -83,6 +83,23 @@ out of scope changes are not recorded, so the values a reader has for them
 are stale until code in scope writes them again. Gaps from the scope never
 count as `lost`.
 
+## Registers
+
+A session records every register value that traced code writes, unless told to
+record only what syscalls are made with and return:
+
+```js
+const session = new TraceSession(strategy, buffer, { registers: "syscalls" });
+```
+
+A block's record is then its header alone, except in a block holding a syscall,
+where the registers a syscall takes are written as it is about to execute: x0
+to x8 and x16 on arm64, and rax, rdi, rsi, rdx, r10, r8 and r9 on x86_64. What
+it returns is written right after it, as with `all`. A block that ends in a call
+or a return also writes the stack pointer as that instruction is about to
+execute, which is what telling frames apart needs. Samples and patch records are
+written either way, but not the registers patches change.
+
 ## Samples
 
 A sample reads memory each time an instruction is about to execute, and
@@ -205,8 +222,8 @@ session.addPatch({ type: "callout", address, callout, data });
   as it lives, even after the patch is removed.
 
 The trace shows what the patch did: the registers it may have changed are
-recorded as written before the instruction, and every time a patch applies, a
-patch record says so. Patches apply before samples at the same address, in the
+recorded as written before the instruction, unless the session records only
+syscalls' registers, and every time a patch applies, a patch record says so. Patches apply before samples at the same address, in the
 order they were added, and like samples they can be added and removed while
 the session is open.
 
@@ -340,7 +357,8 @@ room.
 
 What a syscall returns is written right after it: x0, x1 and NZCV on arm64,
 and rax and rdx on x86_64, whose flags are never written, since the CPU context
-has no slot for them.
+has no slot for them. A session recording only syscalls' registers also writes
+what a syscall takes, at the syscall's own offset, and nothing else.
 
 Sample and patch records are written as the instruction is about to
 execute, so they come before the record of the block it belongs to.
