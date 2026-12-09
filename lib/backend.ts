@@ -80,6 +80,7 @@ typedef enum _ITraceSampleRead ITraceSampleRead;
 typedef enum _ITraceSampleStatus ITraceSampleStatus;
 typedef enum _ITraceSampleLength ITraceSampleLength;
 typedef struct _ITraceSampleCondition ITraceSampleCondition;
+typedef enum _ITracePatchKind ITracePatchKind;
 typedef enum _ITraceBranchOutcome ITraceBranchOutcome;
 typedef enum _ITraceInstructionFate ITraceInstructionFate;
 typedef enum _ITraceScopeSelection ITraceScopeSelection;
@@ -141,16 +142,21 @@ struct _ITraceBlockWrite
 enum _ITraceProbeKind
 {
   ITRACE_PROBE_SAMPLE,
-  ITRACE_PROBE_SET_REGISTER,
-  ITRACE_PROBE_SKIP,
-  ITRACE_PROBE_BRANCH,
-  ITRACE_PROBE_CALLOUT,
+  ITRACE_PROBE_PATCH,
 };
 
 enum _ITraceProbeSite
 {
   ITRACE_SITE_ADDRESS,
   ITRACE_SITE_SYSCALLS,
+};
+
+enum _ITracePatchKind
+{
+  ITRACE_PATCH_SET_REGISTER = 1,
+  ITRACE_PATCH_SKIP,
+  ITRACE_PATCH_BRANCH,
+  ITRACE_PATCH_CALLOUT,
 };
 
 enum _ITraceBranchOutcome
@@ -222,6 +228,7 @@ struct _ITraceProbe
   guint32 length_scale;
   guint32 num_conditions;
   ITraceSampleCondition conditions[ITRACE_SAMPLE_MAX_CONDITIONS];
+  ITracePatchKind patch;
   guint64 value;
   ITraceBranchOutcome outcome;
   ITraceCallout callout;
@@ -465,7 +472,7 @@ itrace_session_add_sample (ITraceSession * session,
 guint32
 itrace_session_add_patch (ITraceSession * session,
                           GumAddress address,
-                          ITraceProbeKind kind,
+                          ITracePatchKind patch,
                           guint32 reg_index,
                           guint64 value,
                           ITraceBranchOutcome outcome,
@@ -474,8 +481,9 @@ itrace_session_add_patch (ITraceSession * session,
 {
   ITraceProbe probe = {
     .address = address,
-    .kind = kind,
+    .kind = ITRACE_PROBE_PATCH,
     .reg_index = reg_index,
+    .patch = patch,
     .value = value,
     .outcome = outcome,
     .callout = callout,
@@ -486,7 +494,7 @@ itrace_session_add_patch (ITraceSession * session,
   probe.id = session->next_probe_id++;
 
   guint8 payload[32] = { 0, };
-  guint32 kind_value = kind;
+  guint32 kind_value = patch;
   guint32 outcome_value = outcome;
   memcpy (payload, &address, 8);
   memcpy (payload + 8, &probe.id, 4);
@@ -1120,23 +1128,23 @@ put_patches (GumStalkerIterator * iterator,
   for (guint i = 0; i != probes->len; i++)
   {
     const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
-    if (probe->kind == ITRACE_PROBE_SAMPLE)
+    if (probe->kind != ITRACE_PROBE_PATCH)
       continue;
 
     ITraceProbe * site = g_memdup2 (probe, sizeof (ITraceProbe));
     site->session = session;
 
-    switch (probe->kind)
+    switch (probe->patch)
     {
-      case ITRACE_PROBE_SET_REGISTER:
+      case ITRACE_PATCH_SET_REGISTER:
         site->first_reg = probe->reg_index;
         site->num_regs = 1;
         break;
-      case ITRACE_PROBE_CALLOUT:
+      case ITRACE_PATCH_CALLOUT:
         site->first_reg = ITRACE_FIRST_GPR_INDEX;
         site->num_regs = ITRACE_GPR_COUNT;
         break;
-      case ITRACE_PROBE_BRANCH:
+      case ITRACE_PATCH_BRANCH:
         fate = (probe->outcome == ITRACE_BRANCH_TAKEN) ? ITRACE_INSTRUCTION_REDIRECTED : ITRACE_INSTRUCTION_SKIPPED;
         break;
       default:
@@ -1168,9 +1176,9 @@ on_patch_hit (GumCpuContext * cpu_context,
   guint64 header = ((guint64) (8 | ITRACE_RECORD_KIND_PATCH) << ITRACE_RECORD_SIZE_SHIFT) | probe->id;
   write_record (probe->session->buffer, (const guint8 *) &header, sizeof (header));
 
-  if (probe->kind == ITRACE_PROBE_SET_REGISTER)
+  if (probe->patch == ITRACE_PATCH_SET_REGISTER)
     regs[probe->reg_index] = probe->value;
-  else if (probe->kind == ITRACE_PROBE_CALLOUT)
+  else if (probe->patch == ITRACE_PATCH_CALLOUT)
     probe->callout (cpu_context, probe->callout_data);
 
   memcpy ((guint8 *) probe->session + probe->log_offset, regs + probe->first_reg, probe->num_regs * 8);
