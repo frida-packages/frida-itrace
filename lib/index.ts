@@ -91,10 +91,30 @@ export class TraceSession {
     }
 
     /**
-     * Reads memory each time the instruction at `spec.address`, or each
-     * syscall instruction, is about to execute, and returns the sample's id.
+     * Records registers' values, or reads memory, each time the instruction at
+     * `spec.address` is about to execute, and returns the sample's id. Memory
+     * can instead be read before every syscall instruction.
      */
     addSample(spec: SampleSpec): number {
+        return ("registers" in spec) ? this.#addRegisterSample(spec) : this.#addMemorySample(spec);
+    }
+
+    #addRegisterSample(spec: RegisterSampleSpec): number {
+        const address = spec.address.strip();
+        this.#checkInScope(address);
+        const sampled = spec.registers.reduce((mask, name) => {
+            const index = registerIndex(name);
+            if (index === 0) {
+                throw new Error(`a register sample cannot be of ${name}`);
+            }
+            return mask.or(uint64(1).shl(index));
+        }, uint64(0));
+        const id = getBackendApi().itrace_session_add_register_sample(this.#handle, address, sampled);
+        this.#invalidate(address);
+        return id;
+    }
+
+    #addMemorySample(spec: MemorySampleSpec): number {
         const address = ("address" in spec) ? spec.address.strip() : NULL;
         if ("address" in spec) {
             this.#checkInScope(address);
@@ -103,7 +123,7 @@ export class TraceSession {
         const length = parseSampleLength((spec.read.type === "bytes") ? spec.read.size : spec.read.maxSize);
         const conditions = parseSampleConditions(spec.when);
         const site = ("address" in spec) ? "address" : spec.site;
-        const id = getBackendApi().itrace_session_add_sample(this.#handle, SAMPLE_SITES.indexOf(site), address,
+        const id = getBackendApi().itrace_session_add_memory_sample(this.#handle, SAMPLE_SITES.indexOf(site), address,
             registerIndex(source.register), source.offset ?? 0, SAMPLE_SOURCES.indexOf(source.indirect ? "indirect" : "direct"),
             SAMPLE_READS.indexOf(spec.read.type), length.max, SAMPLE_LENGTHS.indexOf(length.kind), length.regIndex,
             length.scale, conditions.described, conditions.count);
@@ -381,7 +401,17 @@ export interface PatchCalloutSpec {
     data?: NativePointer;
 }
 
-export type SampleSpec = SampleSite & SampleDetails;
+export type SampleSpec = RegisterSampleSpec | MemorySampleSpec;
+
+/**
+ * Registers to record before the instruction at `address` executes. Not `pc`.
+ */
+export interface RegisterSampleSpec {
+    address: NativePointer;
+    registers: string[];
+}
+
+export type MemorySampleSpec = SampleSite & SampleDetails;
 
 export type SampleSite =
     /**
@@ -823,7 +853,8 @@ interface BackendApi {
     itrace_session_set_scope(session: NativePointer, selection: number, execution: number, ranges: NativePointer,
         count: number): void;
     itrace_session_set_stack(session: NativePointer, base: NativePointer, top: NativePointer): void;
-    itrace_session_add_sample(session: NativePointer, site: number, address: NativePointer, regIndex: number,
+    itrace_session_add_register_sample(session: NativePointer, address: NativePointer, sampledRegisters: UInt64): number;
+    itrace_session_add_memory_sample(session: NativePointer, site: number, address: NativePointer, regIndex: number,
         offset: number, source: number, read: number, size: number, length: number, lengthRegIndex: number,
         lengthScale: number, conditions: NativePointer, numConditions: number): number;
     itrace_session_add_patch(session: NativePointer, address: NativePointer, kind: number, regIndex: number, value: UInt64,
@@ -845,7 +876,9 @@ function _getBackendApi(): BackendApi {
         itrace_session_set_scope: new NF(cm.itrace_session_set_scope, "void",
             ["pointer", "uint", "uint", "pointer", "uint"], nativeOpts),
         itrace_session_set_stack: new NF(cm.itrace_session_set_stack, "void", ["pointer", "pointer", "pointer"], nativeOpts),
-        itrace_session_add_sample: new NF(cm.itrace_session_add_sample, "uint32",
+        itrace_session_add_register_sample: new NF(cm.itrace_session_add_register_sample, "uint32",
+            ["pointer", "pointer", "uint64"], nativeOpts),
+        itrace_session_add_memory_sample: new NF(cm.itrace_session_add_memory_sample, "uint32",
             ["pointer", "uint", "pointer", "uint32", "int64", "uint", "uint", "uint32", "uint", "uint32", "uint32", "pointer",
                 "uint32"], nativeOpts),
         itrace_session_add_patch: new NF(cm.itrace_session_add_patch, "uint32",

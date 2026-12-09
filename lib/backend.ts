@@ -148,7 +148,8 @@ struct _ITraceBlockWrite
 
 enum _ITraceProbeKind
 {
-  ITRACE_PROBE_SAMPLE,
+  ITRACE_PROBE_REGISTER_SAMPLE,
+  ITRACE_PROBE_MEMORY_SAMPLE,
   ITRACE_PROBE_PATCH,
 };
 
@@ -240,6 +241,7 @@ struct _ITraceProbe
   ITraceBranchOutcome outcome;
   ITraceCallout callout;
   gpointer callout_data;
+  guint64 sampled_registers;
   guint32 log_offset;
   guint32 first_reg;
   guint32 num_regs;
@@ -280,8 +282,10 @@ static void collect_probes (ITraceSession * session, GumAddress address, gboolea
 static ITraceInstructionFate put_patches (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes,
     guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static void on_patch_hit (GumCpuContext * cpu_context, gpointer user_data);
-static void put_samples (GumStalkerIterator * iterator, ITraceWriter * cw, ITraceSession * session, GArray * probes);
-static void on_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
+static void put_memory_samples (GumStalkerIterator * iterator, ITraceWriter * cw, ITraceSession * session, GArray * probes);
+static void on_memory_sample_hit (GumCpuContext * cpu_context, gpointer user_data);
+static void put_register_samples (GumStalkerIterator * iterator, ITraceWriter * cw, ITraceSession * session, GArray * probes,
+    guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static gsize sample_size (const ITraceProbe * probe, const guint64 * regs);
 static gsize read_sample_data (const ITraceSession * session, GumAddress sp, GumAddress address, gsize size, ITraceSampleRead read,
     guint8 * data, ITraceSampleStatus * status);
@@ -307,6 +311,7 @@ static void put_conditional_sample (GumStalkerIterator * iterator, GumX86Writer 
 static GumX86Reg pick_scratch_register (const ITraceProbe * site);
 static gboolean condition_uses_register (const ITraceProbe * site, GumX86Reg reg);
 static GumX86Reg register_from_index (guint32 index);
+static x86_reg capstone_register_from_index (guint32 index);
 static x86_reg register_to_full_size_register (x86_reg reg);
 static void put_register_writes (GumStalkerIterator * iterator, GumX86Writer * cw, ITraceSession * session, const uint16_t * regs,
     uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
@@ -318,6 +323,7 @@ static void put_conditional_sample (GumStalkerIterator * iterator, GumArm64Write
 static arm64_reg pick_scratch_register (const ITraceProbe * site);
 static gboolean condition_uses_register (const ITraceProbe * site, arm64_reg reg);
 static arm64_reg register_from_index (guint32 index);
+static arm64_reg capstone_register_from_index (guint32 index);
 static arm64_reg register_to_full_size_register (arm64_reg reg);
 static void put_register_writes (GumStalkerIterator * iterator, GumArm64Writer * cw, ITraceSession * session, const uint16_t * regs,
     uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
@@ -432,24 +438,43 @@ itrace_session_set_stack (ITraceSession * session,
 }
 
 guint32
-itrace_session_add_sample (ITraceSession * session,
-                           ITraceProbeSite site,
-                           GumAddress address,
-                           guint32 reg_index,
-                           gint64 offset,
-                           ITraceSampleSource source,
-                           ITraceSampleRead read,
-                           guint32 size,
-                           ITraceSampleLength length,
-                           guint32 length_reg_index,
-                           guint32 length_scale,
-                           const ITraceSampleCondition * conditions,
-                           guint32 num_conditions)
+itrace_session_add_register_sample (ITraceSession * session,
+                                    GumAddress address,
+                                    guint64 sampled_registers)
+{
+  ITraceProbe probe = {
+    .address = address,
+    .kind = ITRACE_PROBE_REGISTER_SAMPLE,
+    .sampled_registers = sampled_registers,
+  };
+
+  g_mutex_lock (&session->probe_lock);
+  probe.id = session->next_probe_id++;
+  g_array_append_val (session->probes, probe);
+  g_mutex_unlock (&session->probe_lock);
+
+  return probe.id;
+}
+
+guint32
+itrace_session_add_memory_sample (ITraceSession * session,
+                                  ITraceProbeSite site,
+                                  GumAddress address,
+                                  guint32 reg_index,
+                                  gint64 offset,
+                                  ITraceSampleSource source,
+                                  ITraceSampleRead read,
+                                  guint32 size,
+                                  ITraceSampleLength length,
+                                  guint32 length_reg_index,
+                                  guint32 length_scale,
+                                  const ITraceSampleCondition * conditions,
+                                  guint32 num_conditions)
 {
   ITraceProbe probe = {
     .address = address,
     .site = site,
-    .kind = ITRACE_PROBE_SAMPLE,
+    .kind = ITRACE_PROBE_MEMORY_SAMPLE,
     .reg_index = reg_index,
     .size = size,
     .offset = offset,
@@ -667,7 +692,8 @@ transform (GumStalkerIterator * iterator,
 
     collect_probes (session, insn->address, insn_is_syscall, probes);
     ITraceInstructionFate fate = put_patches (iterator, session, probes, insn->address - block_address, &log_buf_offset, writes);
-    put_samples (iterator, cw, session, probes);
+    put_memory_samples (iterator, cw, session, probes);
+    put_register_samples (iterator, cw, session, probes, insn->address - block_address, &log_buf_offset, writes);
 
     gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && insn_is_syscall;
     gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
@@ -1088,17 +1114,17 @@ on_patch_hit (GumCpuContext * cpu_context,
 }
 
 static void
-put_samples (GumStalkerIterator * iterator,
-             ITraceWriter * cw,
-             ITraceSession * session,
-             GArray * probes)
+put_memory_samples (GumStalkerIterator * iterator,
+                    ITraceWriter * cw,
+                    ITraceSession * session,
+                    GArray * probes)
 {
   gboolean user_data_reg_released = FALSE;
 
   for (guint i = 0; i != probes->len; i++)
   {
     const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
-    if (probe->kind != ITRACE_PROBE_SAMPLE)
+    if (probe->kind != ITRACE_PROBE_MEMORY_SAMPLE)
       continue;
 
     ITraceProbe * site = g_memdup2 (probe, sizeof (ITraceProbe));
@@ -1106,7 +1132,7 @@ put_samples (GumStalkerIterator * iterator,
 
     if (probe->num_conditions == 0)
     {
-      gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+      gum_stalker_iterator_put_callout (iterator, on_memory_sample_hit, site, (GDestroyNotify) free_probe);
       continue;
     }
 
@@ -1120,8 +1146,8 @@ put_samples (GumStalkerIterator * iterator,
 }
 
 static void
-on_sample_hit (GumCpuContext * cpu_context,
-               gpointer user_data)
+on_memory_sample_hit (GumCpuContext * cpu_context,
+                      gpointer user_data)
 {
   const ITraceProbe * probe = user_data;
   const ITraceSession * session = probe->session;
@@ -1161,6 +1187,33 @@ on_sample_hit (GumCpuContext * cpu_context,
   memcpy (record + 20, &length_value, 4);
 
   write_record (probe->session->buffer, record, size);
+}
+
+static void
+put_register_samples (GumStalkerIterator * iterator,
+                      ITraceWriter * cw,
+                      ITraceSession * session,
+                      GArray * probes,
+                      guint32 block_offset,
+                      guint * log_buf_offset,
+                      GArray * writes)
+{
+  for (guint i = 0; i != probes->len; i++)
+  {
+    const ITraceProbe * probe = &g_array_index (probes, ITraceProbe, i);
+    if (probe->kind != ITRACE_PROBE_REGISTER_SAMPLE)
+      continue;
+
+    cs_regs regs;
+    uint8_t num_regs = 0;
+    for (guint32 index = 0; index != 64; index++)
+    {
+      if ((probe->sampled_registers & ((guint64) 1 << index)) != 0)
+        regs[num_regs++] = capstone_register_from_index (index);
+    }
+
+    put_register_writes (iterator, cw, session, regs, num_regs, block_offset, log_buf_offset, writes);
+  }
 }
 
 static gsize
@@ -1432,7 +1485,7 @@ put_conditional_sample (GumStalkerIterator * iterator,
   gum_x86_writer_put_pop_reg (cw, scratch);
   gum_x86_writer_put_popfx (cw);
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, RED_ZONE_SIZE);
-  gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+  gum_stalker_iterator_put_callout (iterator, on_memory_sample_hit, site, (GDestroyNotify) free_probe);
   gum_x86_writer_put_jmp_near_label (cw, done);
 
   gum_x86_writer_put_label (cw, mismatch);
@@ -1474,6 +1527,17 @@ register_from_index (guint32 index)
   const GumX86Reg registers[] = {
     GUM_X86_RIP, GUM_X86_R15, GUM_X86_R14, GUM_X86_R13, GUM_X86_R12, GUM_X86_R11, GUM_X86_R10, GUM_X86_R9, GUM_X86_R8,
     GUM_X86_RDI, GUM_X86_RSI, GUM_X86_RBP, GUM_X86_RSP, GUM_X86_RBX, GUM_X86_RDX, GUM_X86_RCX, GUM_X86_RAX,
+  };
+
+  return registers[index];
+}
+
+static x86_reg
+capstone_register_from_index (guint32 index)
+{
+  const x86_reg registers[] = {
+    X86_REG_RIP, X86_REG_R15, X86_REG_R14, X86_REG_R13, X86_REG_R12, X86_REG_R11, X86_REG_R10, X86_REG_R9, X86_REG_R8,
+    X86_REG_RDI, X86_REG_RSI, X86_REG_RBP, X86_REG_RSP, X86_REG_RBX, X86_REG_RDX, X86_REG_RCX, X86_REG_RAX,
   };
 
   return registers[index];
@@ -1703,7 +1767,7 @@ put_conditional_sample (GumStalkerIterator * iterator,
   }
 
   gum_arm64_writer_put_ldr_reg_reg_offset_mode (cw, scratch, ARM64_REG_SP, 16 + RED_ZONE_SIZE, GUM_INDEX_POST_ADJUST);
-  gum_stalker_iterator_put_callout (iterator, on_sample_hit, site, (GDestroyNotify) free_probe);
+  gum_stalker_iterator_put_callout (iterator, on_memory_sample_hit, site, (GDestroyNotify) free_probe);
   gum_arm64_writer_put_b_label (cw, done);
 
   gum_arm64_writer_put_label (cw, mismatch);
@@ -1745,6 +1809,16 @@ register_from_index (guint32 index)
   if (index == 33)
     return ARM64_REG_LR;
   return ARM64_REG_X0 + (index - 3);
+}
+
+static arm64_reg
+capstone_register_from_index (guint32 index)
+{
+  if (index == 1)
+    return ARM64_REG_SP;
+  if (index == 2)
+    return ARM64_REG_NZCV;
+  return register_from_index (index);
 }
 
 static arm64_reg

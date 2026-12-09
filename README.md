@@ -102,8 +102,29 @@ written either way, but not the registers patches change.
 
 ## Samples
 
-A sample reads memory each time an instruction is about to execute, and
-writes what it read to the trace, in order with the block records:
+A sample records registers' values or reads memory each time an instruction is
+about to execute. Both kinds are added with `addSample()`, or through the
+session option `samples`, and removed with `removeSample()`, also while the
+session is open: Stalker then compiles the blocks holding their addresses
+again.
+
+### Registers
+
+A register sample records registers' values as writes at the instruction in
+the block's record, which takes no callout:
+
+```js
+const id = session.addSample({ address, registers: ["x0", "x1", "sp"] });
+session.removeSample(id);
+```
+
+It is how a session recording only syscalls' registers still shows chosen
+values. Any register but the program counter.
+
+### Memory
+
+A memory sample writes what it read to the trace, in order with the block
+records:
 
 ```js
 const session = new TraceSession(strategy, buffer, {
@@ -134,7 +155,7 @@ The length can come from a register as the instruction is about to execute,
 counting units of `scale` bytes (1 by default), of which at most `max` bytes
 are read: `size: { register: "x2", scale: 4, max: 256 }`.
 
-A sample can be made conditional on registers' values, which are checked
+A memory sample can be made conditional on registers' values, which are checked
 inline, before the instruction, so a sample that does not apply costs about as
 much as nothing at all. With several conditions, all of them must hold; a
 sample takes up to four:
@@ -148,16 +169,13 @@ session.addSample({
 });
 ```
 
-Samples can be added and removed while the session is open. Stalker then
-compiles the blocks holding their addresses again.
+#### Syscalls
 
-### Syscalls
-
-A sample can go before every syscall instruction in scope (SVC on arm64, SYSCALL
-on x86_64) in place of one address, which shows what syscalls made inline,
-without libc, were given. With conditions on the register holding the syscall's
-number, a list of such samples describes a table of syscalls and the arguments
-worth reading:
+A memory sample can go before every syscall instruction in scope (SVC on arm64,
+SYSCALL on x86_64) in place of one address, which shows what syscalls made
+inline, without libc, were given. With conditions on the register holding the
+syscall's number, a list of such samples describes a table of syscalls and the
+arguments worth reading:
 
 ```js
 const path = { type: "cstring", maxSize: 1024 };
