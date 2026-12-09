@@ -245,7 +245,28 @@ syscalls' registers, and every time a patch applies, a patch record says so. Pat
 order they were added, and like samples they can be added and removed while
 the session is open.
 
+## Code cache
+
+Whether Stalker keeps the code it generates on disk is up to the application,
+which opts in by setting `Stalker.cacheDir`:
+
+```js
+Stalker.cacheDir = "/path/to/cache";
+```
+
+A session that starts tracing while it is set caches its instrumented code
+there, and later sessions, in this process or another, start from that code
+rather than generating it again. The trace is the same either way; blocks with
+samples or patches, and those where a range strategy ends, are always
+generated afresh. A session that starts tracing while `Stalker.cacheDir` is
+`null` generates all of its code.
+
 ## Compatibility
+
+This version needs a Frida with Stalker's code cache, whose Gum provides
+`gum_stalker_iterator_set_cache_data()` and
+`gum_stalker_iterator_mark_uncacheable()`, has `Stalker.cacheDir`, and takes
+`cache` in `Stalker.follow()`'s options.
 
 Version 8 needs Frida 17.31.0 or later, whose Gum provides
 `gum_memory_read_into()`, `gum_stalker_iterator_put_chaining_jump()` and

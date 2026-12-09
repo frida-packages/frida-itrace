@@ -41,6 +41,7 @@ const REGISTER_RECORDINGS: RegisterRecording[] = ["all", "syscalls"];
 const ADDRESS_SPACE_END = 2 ** 48;
 
 const getBackend = memoize(_getBackend);
+const getBackendDigest = memoize(_getBackendDigest);
 const getBackendApi = memoize(_getBackendApi);
 const getReadImpl = memoize(_getReadImpl);
 const getPosixApi = memoize(_getPosixApi);
@@ -71,6 +72,7 @@ export class TraceSession {
     #syscallSamples = new Set<number>();
     #threadId: number | undefined;
     #listener: InvocationListener | undefined;
+    #registers: RegisterRecording;
 
     constructor(
             public strategy: TraceStrategy,
@@ -79,7 +81,8 @@ export class TraceSession {
         const api = getBackendApi();
 
         const endAddress = (strategy.type === "range") ? strategy.end : NULL;
-        const registers = REGISTER_RECORDINGS.indexOf(options.registers ?? "all");
+        this.#registers = options.registers ?? "all";
+        const registers = REGISTER_RECORDINGS.indexOf(this.#registers);
         this.#handle = new SessionHandle(api.itrace_session_new(getRegion(buffer), endAddress, registers), buffer);
 
         if (options.scope !== undefined) {
@@ -290,7 +293,26 @@ export class TraceSession {
             transform: getBackend().transform,
             data: this.#handle,
             exclude: this.#exclusions,
-        } as StalkerOptions);
+            cache: this.#prepareCache(),
+        });
+    }
+
+    #prepareCache(): StalkerCacheOptions | undefined {
+        if (Stalker.cacheDir === null) {
+            return undefined;
+        }
+
+        const backend = getBackend();
+        return {
+            key: `frida-itrace:${getBackendDigest()}:registers=${this.#registers}`,
+            regions: [{
+                name: "itrace-write-impl",
+                base: backend.itrace_write_impl.readPointer().strip(),
+                size: backend.itrace_write_impl_size.readU32(),
+            }],
+            userData: "embedded",
+            restore: backend.restore,
+        };
     }
 
     #onEnd = () => {
@@ -856,6 +878,10 @@ function installWriteImpl(cm: CModule) {
     });
     cm.itrace_write_impl.writePointer(impl.sign());
     Object.defineProperty(cm, "$writeImpl", { value: impl });
+}
+
+function _getBackendDigest(): string {
+    return Checksum.compute("sha256", backend.code);
 }
 
 interface BackendApi {
