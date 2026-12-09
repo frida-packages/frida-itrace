@@ -294,6 +294,8 @@ static GumX86Reg pick_scratch_register (const ITraceProbe * site);
 static gboolean condition_uses_register (const ITraceProbe * site, GumX86Reg reg);
 static GumX86Reg register_from_index (guint32 index);
 static x86_reg register_to_full_size_register (x86_reg reg);
+static void put_register_writes (GumStalkerIterator * iterator, GumX86Writer * cw, ITraceSession * session, const uint16_t * regs,
+    uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static void contain_write_impl (void);
 
 #elif defined (HAVE_ARM64)
@@ -303,6 +305,8 @@ static arm64_reg pick_scratch_register (const ITraceProbe * site);
 static gboolean condition_uses_register (const ITraceProbe * site, arm64_reg reg);
 static arm64_reg register_from_index (guint32 index);
 static arm64_reg register_to_full_size_register (arm64_reg reg);
+static void put_register_writes (GumStalkerIterator * iterator, GumArm64Writer * cw, ITraceSession * session, const uint16_t * regs,
+    uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
 static void contain_write_impl (void);
 static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize size, arm64_reg session_reg, gsize offset);
 
@@ -756,133 +760,8 @@ transform (GumStalkerIterator * iterator,
     if (is_last_in_block)
       continue;
 
-#if defined (HAVE_I386)
-    session_gum = gum_x86_reg_from_capstone (gum_stalker_iterator_get_user_data_reg (iterator));
-#else
-    session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
-#endif
-
     guint block_offset = (insn->address + insn->size) - block_address;
-
-#if defined (HAVE_I386)
-    for (uint8_t i = 0; i != num_regs_written; i++)
-    {
-      x86_reg reg = regs_written[i];
-
-      if (reg == X86_REG_EFLAGS || reg == X86_REG_RIP)
-        continue;
-
-      guint cpu_reg_index;
-
-      switch (reg)
-      {
-        case X86_REG_R15: cpu_reg_index = 1; break;
-        case X86_REG_R14: cpu_reg_index = 2; break;
-        case X86_REG_R13: cpu_reg_index = 3; break;
-        case X86_REG_R12: cpu_reg_index = 4; break;
-        case X86_REG_R11: cpu_reg_index = 5; break;
-        case X86_REG_R10: cpu_reg_index = 6; break;
-        case X86_REG_R9:  cpu_reg_index = 7; break;
-        case X86_REG_R8:  cpu_reg_index = 8; break;
-        case X86_REG_RDI: cpu_reg_index = 9; break;
-        case X86_REG_RSI: cpu_reg_index = 10; break;
-        case X86_REG_RBP: cpu_reg_index = 11; break;
-        case X86_REG_RSP: cpu_reg_index = 12; break;
-        case X86_REG_RBX: cpu_reg_index = 13; break;
-        case X86_REG_RDX: cpu_reg_index = 14; break;
-        case X86_REG_RCX: cpu_reg_index = 15; break;
-        case X86_REG_RAX: cpu_reg_index = 16; break;
-        default: continue;
-      }
-
-      gsize offset = G_STRUCT_OFFSET (ITraceSession, log_buf) + log_buf_offset;
-      gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum, offset, gum_x86_reg_from_capstone (reg));
-
-      ITraceBlockWrite write = { block_offset, cpu_reg_index };
-      g_array_append_val (writes, write);
-
-      log_buf_offset += 8;
-    }
-#else
-    for (uint8_t i = 0; i != num_regs_written; i++)
-    {
-      arm64_reg reg = regs_written[i];
-
-      guint cpu_reg_index;
-      arm64_reg source_reg;
-      gsize size;
-      arm64_reg temp_reg = ARM64_REG_INVALID;
-
-      if (reg == ARM64_REG_SP)
-      {
-        temp_reg = ARM64_REG_X0;
-
-        cpu_reg_index = 1;
-        source_reg = temp_reg;
-        size = 8;
-      }
-      else if (reg >= ARM64_REG_X0 && reg <= ARM64_REG_X28)
-      {
-        cpu_reg_index = 3 + (reg - ARM64_REG_X0);
-        source_reg = reg;
-        size = 8;
-      }
-      else if (reg == ARM64_REG_FP)
-      {
-        cpu_reg_index = 32;
-        source_reg = reg;
-        size = 8;
-      }
-      else if (reg == ARM64_REG_LR)
-      {
-        cpu_reg_index = 33;
-        source_reg = reg;
-        size = 8;
-      }
-      else if (reg >= ARM64_REG_Q0 && reg <= ARM64_REG_Q31)
-      {
-        cpu_reg_index = 34 + (reg - ARM64_REG_Q0);
-        source_reg = reg;
-        size = 16;
-      }
-      else if (reg == ARM64_REG_NZCV)
-      {
-        temp_reg = ARM64_REG_X0;
-
-        cpu_reg_index = 2;
-        source_reg = temp_reg;
-        size = 8;
-      }
-      else if (reg == ARM64_REG_XZR || reg == ARM64_REG_WZR)
-      {
-        continue;
-      }
-      else
-      {
-        panic (session, "Unhandled register: %s", cs_reg_name (capstone, reg));
-        while (TRUE)
-          ;
-      }
-
-      if (temp_reg != ARM64_REG_INVALID)
-        gum_arm64_writer_put_str_reg_reg_offset (cw, temp_reg, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
-
-      if (reg == ARM64_REG_SP)
-        gum_arm64_writer_put_mov_reg_reg (cw, temp_reg, ARM64_REG_SP);
-      else if (reg == ARM64_REG_NZCV)
-        gum_arm64_writer_put_mov_reg_nzcv (cw, temp_reg);
-
-      emit_log_buf_store (cw, source_reg, size, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + log_buf_offset);
-
-      ITraceBlockWrite write = { block_offset, cpu_reg_index };
-      g_array_append_val (writes, write);
-
-      log_buf_offset += size;
-
-      if (temp_reg != ARM64_REG_INVALID)
-        gum_arm64_writer_put_ldr_reg_reg_offset (cw, temp_reg, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
-    }
-#endif
+    put_register_writes (iterator, cw, session, regs_written, num_regs_written, block_offset, &log_buf_offset, writes);
   }
 
   if (!in_scope)
@@ -1565,6 +1444,58 @@ register_to_full_size_register (x86_reg reg)
 }
 
 static void
+put_register_writes (GumStalkerIterator * iterator,
+                     GumX86Writer * cw,
+                     ITraceSession * session,
+                     const uint16_t * regs,
+                     uint8_t num_regs,
+                     guint32 block_offset,
+                     guint * log_buf_offset,
+                     GArray * writes)
+{
+  GumX86Reg session_gum = gum_x86_reg_from_capstone (gum_stalker_iterator_get_user_data_reg (iterator));
+
+  for (uint8_t i = 0; i != num_regs; i++)
+  {
+    x86_reg reg = regs[i];
+
+    if (reg == X86_REG_EFLAGS || reg == X86_REG_RIP)
+      continue;
+
+    guint cpu_reg_index;
+
+    switch (reg)
+    {
+      case X86_REG_R15: cpu_reg_index = 1; break;
+      case X86_REG_R14: cpu_reg_index = 2; break;
+      case X86_REG_R13: cpu_reg_index = 3; break;
+      case X86_REG_R12: cpu_reg_index = 4; break;
+      case X86_REG_R11: cpu_reg_index = 5; break;
+      case X86_REG_R10: cpu_reg_index = 6; break;
+      case X86_REG_R9:  cpu_reg_index = 7; break;
+      case X86_REG_R8:  cpu_reg_index = 8; break;
+      case X86_REG_RDI: cpu_reg_index = 9; break;
+      case X86_REG_RSI: cpu_reg_index = 10; break;
+      case X86_REG_RBP: cpu_reg_index = 11; break;
+      case X86_REG_RSP: cpu_reg_index = 12; break;
+      case X86_REG_RBX: cpu_reg_index = 13; break;
+      case X86_REG_RDX: cpu_reg_index = 14; break;
+      case X86_REG_RCX: cpu_reg_index = 15; break;
+      case X86_REG_RAX: cpu_reg_index = 16; break;
+      default: continue;
+    }
+
+    gsize offset = G_STRUCT_OFFSET (ITraceSession, log_buf) + *log_buf_offset;
+    gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, session_gum, offset, gum_x86_reg_from_capstone (reg));
+
+    ITraceBlockWrite write = { block_offset, cpu_reg_index };
+    g_array_append_val (writes, write);
+
+    *log_buf_offset += 8;
+  }
+}
+
+static void
 contain_write_impl (void)
 {
   __asm__ volatile (
@@ -1771,6 +1702,98 @@ register_to_full_size_register (arm64_reg reg)
     return ARM64_REG_Q0 + (reg - ARM64_REG_B0);
 
   return reg;
+}
+
+static void
+put_register_writes (GumStalkerIterator * iterator,
+                     GumArm64Writer * cw,
+                     ITraceSession * session,
+                     const uint16_t * regs,
+                     uint8_t num_regs,
+                     guint32 block_offset,
+                     guint * log_buf_offset,
+                     GArray * writes)
+{
+  arm64_reg session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
+
+  for (uint8_t i = 0; i != num_regs; i++)
+  {
+    arm64_reg reg = regs[i];
+
+    guint cpu_reg_index;
+    arm64_reg source_reg;
+    gsize size;
+    arm64_reg temp_reg = ARM64_REG_INVALID;
+
+    if (reg == ARM64_REG_SP)
+    {
+      temp_reg = ARM64_REG_X0;
+
+      cpu_reg_index = 1;
+      source_reg = temp_reg;
+      size = 8;
+    }
+    else if (reg >= ARM64_REG_X0 && reg <= ARM64_REG_X28)
+    {
+      cpu_reg_index = 3 + (reg - ARM64_REG_X0);
+      source_reg = reg;
+      size = 8;
+    }
+    else if (reg == ARM64_REG_FP)
+    {
+      cpu_reg_index = 32;
+      source_reg = reg;
+      size = 8;
+    }
+    else if (reg == ARM64_REG_LR)
+    {
+      cpu_reg_index = 33;
+      source_reg = reg;
+      size = 8;
+    }
+    else if (reg >= ARM64_REG_Q0 && reg <= ARM64_REG_Q31)
+    {
+      cpu_reg_index = 34 + (reg - ARM64_REG_Q0);
+      source_reg = reg;
+      size = 16;
+    }
+    else if (reg == ARM64_REG_NZCV)
+    {
+      temp_reg = ARM64_REG_X0;
+
+      cpu_reg_index = 2;
+      source_reg = temp_reg;
+      size = 8;
+    }
+    else if (reg == ARM64_REG_XZR || reg == ARM64_REG_WZR)
+    {
+      continue;
+    }
+    else
+    {
+      panic (session, "Unhandled register: %s", cs_reg_name (gum_stalker_iterator_get_capstone (iterator), reg));
+      while (TRUE)
+        ;
+    }
+
+    if (temp_reg != ARM64_REG_INVALID)
+      gum_arm64_writer_put_str_reg_reg_offset (cw, temp_reg, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
+
+    if (reg == ARM64_REG_SP)
+      gum_arm64_writer_put_mov_reg_reg (cw, temp_reg, ARM64_REG_SP);
+    else if (reg == ARM64_REG_NZCV)
+      gum_arm64_writer_put_mov_reg_nzcv (cw, temp_reg);
+
+    emit_log_buf_store (cw, source_reg, size, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + *log_buf_offset);
+
+    ITraceBlockWrite write = { block_offset, cpu_reg_index };
+    g_array_append_val (writes, write);
+
+    *log_buf_offset += size;
+
+    if (temp_reg != ARM64_REG_INVALID)
+      gum_arm64_writer_put_ldr_reg_reg_offset (cw, temp_reg, session_reg, G_STRUCT_OFFSET (ITraceSession, saved_regs));
+  }
 }
 
 static void
