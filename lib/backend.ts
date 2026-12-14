@@ -24,8 +24,7 @@ typedef GumX86Writer ITraceWriter;
 
 typedef GumArm64Writer ITraceWriter;
 
-/* dmb ish — full barrier, inner shareable domain */
-# define memory_barrier() __asm__ volatile (".int 0xd5033bbf")
+# define memory_barrier() __asm__ volatile ("dmb ish")
 
 #else
 # error "Unsupported architecture"
@@ -273,7 +272,7 @@ struct _ITraceSession
 
 extern void on_end (ITraceSession * session);
 extern int munmap (void * address, gsize size);
-extern void itrace_write_impl (void);
+gpointer itrace_write_impl;
 
 static gboolean is_in_scope (ITraceSession * session, GumAddress address);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
@@ -315,7 +314,6 @@ static x86_reg capstone_register_from_index (guint32 index);
 static x86_reg register_to_full_size_register (x86_reg reg);
 static void put_register_writes (GumStalkerIterator * iterator, GumX86Writer * cw, ITraceSession * session, const uint16_t * regs,
     uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
-static void contain_write_impl (void);
 
 #elif defined (HAVE_ARM64)
 
@@ -327,7 +325,6 @@ static arm64_reg capstone_register_from_index (guint32 index);
 static arm64_reg register_to_full_size_register (arm64_reg reg);
 static void put_register_writes (GumStalkerIterator * iterator, GumArm64Writer * cw, ITraceSession * session, const uint16_t * regs,
     uint8_t num_regs, guint32 block_offset, guint * log_buf_offset, GArray * writes);
-static void contain_write_impl (void);
 static void emit_log_buf_store (GumArm64Writer * cw, arm64_reg source_reg, gsize size, arm64_reg session_reg, gsize offset);
 
 #endif
@@ -1649,110 +1646,103 @@ put_register_writes (GumStalkerIterator * iterator,
   }
 }
 
-static void __attribute__ ((used))
-contain_write_impl (void)
-{
-  __asm__ volatile (
-    ".globl itrace_write_impl\\n"
-    ".globl _itrace_write_impl\\n"
-    "itrace_write_impl:\\n"
-    "_itrace_write_impl:\\n"
-    ".byte 0x49, 0x89, 0x4f, 0x28\\n"             /* mov [r15 + 0x28], rcx            */
-    ".byte 0x49, 0x89, 0x57, 0x30\\n"             /* mov [r15 + 0x30], rdx            */
-    ".byte 0x49, 0x89, 0x77, 0x38\\n"             /* mov [r15 + 0x38], rsi            */
-    ".byte 0x49, 0x89, 0x7f, 0x40\\n"             /* mov [r15 + 0x40], rdi            */
-    ".byte 0x4d, 0x89, 0x47, 0x48\\n"             /* mov [r15 + 0x48], r8             */
-    ".byte 0x4d, 0x89, 0x4f, 0x50\\n"             /* mov [r15 + 0x50], r9             */
-    ".byte 0x4d, 0x89, 0x57, 0x58\\n"             /* mov [r15 + 0x58], r10            */
-    ".byte 0x4d, 0x89, 0x5f, 0x60\\n"             /* mov [r15 + 0x60], r11            */
-    ".byte 0x9f\\n"                               /* lahf                             */
-    ".byte 0x0f, 0x90, 0xc0\\n"                   /* seto al                          */
-    ".byte 0x49, 0x89, 0x47, 0x68\\n"             /* mov [r15 + 0x68], rax            */
-    ".byte 0x49, 0x8b, 0x3f\\n"                   /* mov rdi, [r15]                   */
-    ".byte 0x49, 0x8b, 0x4f, 0x08\\n"             /* mov rcx, [r15 + 0x8]             */
-    ".byte 0x48, 0x8b, 0x37\\n"                   /* mov rsi, [rdi]                   */
-    ".byte 0x4c, 0x8b, 0x47, 0x28\\n"             /* mov r8, [rdi + 0x28]             */
-    ".byte 0x4c, 0x8b, 0x4f, 0x40\\n"             /* mov r9, [rdi + 0x40]             */
-    ".byte 0x4c, 0x8d, 0x14, 0x0e\\n"             /* lea r10, [rsi + rcx]             */
-    ".byte 0x83, 0x7f, 0x38, 0x00\\n"             /* cmp dword [rdi + 0x38], 0x0      */
-    ".byte 0x0f, 0x85, 0x19, 0x00, 0x00, 0x00\\n" /* jne drop_oldest                  */
-    ".byte 0x4c, 0x89, 0xd0\\n"                   /* mov rax, r10                     */
-    ".byte 0x4c, 0x29, 0xc8\\n"                   /* sub rax, r9                      */
-    ".byte 0x4c, 0x39, 0xc0\\n"                   /* cmp rax, r8                      */
-    ".byte 0x0f, 0x86, 0x4b, 0x00, 0x00, 0x00\\n" /* jbe copy                         */
-    ".byte 0x48, 0x83, 0x47, 0x10, 0x01\\n"       /* add [rdi + 0x10], 0x1            */
-    ".byte 0xe9, 0xa9, 0x00, 0x00, 0x00\\n"       /* jmp beach                        */
-    /* drop_oldest: */
-    ".byte 0x48, 0x8b, 0x47, 0x08\\n"             /* mov rax, [rdi + 0x8]             */
-    ".byte 0x4c, 0x39, 0xc8\\n"                   /* cmp rax, r9                      */
-    ".byte 0x4c, 0x0f, 0x47, 0xc8\\n"             /* cmova r9, rax                    */
-    /* make_room: */
-    ".byte 0x4c, 0x89, 0xd0\\n"                   /* mov rax, r10                     */
-    ".byte 0x4c, 0x29, 0xc8\\n"                   /* sub rax, r9                      */
-    ".byte 0x4c, 0x39, 0xc0\\n"                   /* cmp rax, r8                      */
-    ".byte 0x0f, 0x86, 0x23, 0x00, 0x00, 0x00\\n" /* jbe room_made                    */
-    ".byte 0x4c, 0x89, 0xc8\\n"                   /* mov rax, r9                      */
-    ".byte 0x31, 0xd2\\n"                         /* xor edx, edx                     */
-    ".byte 0x49, 0xf7, 0xf0\\n"                   /* div r8                           */
-    ".byte 0x48, 0x8b, 0x84, 0x17, 0x80, 0x00\\n" /* mov rax, [rdi + rdx + 0x80]      */
-    ".byte 0x00, 0x00\\n"
-    ".byte 0x48, 0xc1, 0xe8, 0x30\\n"             /* shr rax, 0x30                    */
-    ".byte 0x25, 0xf8, 0xff, 0x00, 0x00\\n"       /* and eax, 0xfff8                  */
-    ".byte 0x49, 0x01, 0xc1\\n"                   /* add r9, rax                      */
-    ".byte 0x48, 0x83, 0x47, 0x10, 0x01\\n"       /* add [rdi + 0x10], 0x1            */
-    ".byte 0xeb, 0xce\\n"                         /* jmp make_room                    */
-    /* room_made: */
-    ".byte 0x4c, 0x89, 0x4f, 0x08\\n"             /* mov [rdi + 0x8], r9              */
-    /* copy: */
-    ".byte 0x48, 0x89, 0xf0\\n"                   /* mov rax, rsi                     */
-    ".byte 0x31, 0xd2\\n"                         /* xor edx, edx                     */
-    ".byte 0x49, 0xf7, 0xf0\\n"                   /* div r8                           */
-    ".byte 0x4d, 0x8d, 0x4f, 0x70\\n"             /* lea r9, [r15 + 0x70]             */
-    ".byte 0x4c, 0x89, 0xc0\\n"                   /* mov rax, r8                      */
-    ".byte 0x48, 0x29, 0xd0\\n"                   /* sub rax, rdx                     */
-    ".byte 0x48, 0x39, 0xc1\\n"                   /* cmp rcx, rax                     */
-    ".byte 0x48, 0x0f, 0x42, 0xc1\\n"             /* cmovb rax, rcx                   */
-    ".byte 0x48, 0x8d, 0x94, 0x17, 0x80, 0x00\\n" /* lea rdx, [rdi + rdx + 0x80]      */
-    ".byte 0x00, 0x00\\n"
-    ".byte 0x48, 0x29, 0xc1\\n"                   /* sub rcx, rax                     */
-    /* copy_first: */
-    ".byte 0x48, 0x85, 0xc0\\n"                   /* test rax, rax                    */
-    ".byte 0x0f, 0x84, 0x14, 0x00, 0x00, 0x00\\n" /* je copy_second                   */
-    ".byte 0x4d, 0x8b, 0x19\\n"                   /* mov r11, [r9]                    */
-    ".byte 0x4c, 0x89, 0x1a\\n"                   /* mov [rdx], r11                   */
-    ".byte 0x49, 0x83, 0xc1, 0x08\\n"             /* add r9, 0x8                      */
-    ".byte 0x48, 0x83, 0xc2, 0x08\\n"             /* add rdx, 0x8                     */
-    ".byte 0x48, 0x83, 0xe8, 0x08\\n"             /* sub rax, 0x8                     */
-    ".byte 0xeb, 0xe3\\n"                         /* jmp copy_first                   */
-    /* copy_second: */
-    ".byte 0x48, 0x8d, 0x97, 0x80, 0x00, 0x00\\n" /* lea rdx, [rdi + 0x80]            */
-    ".byte 0x00\\n"
-    /* copy_second_loop: */
-    ".byte 0x48, 0x85, 0xc9\\n"                   /* test rcx, rcx                    */
-    ".byte 0x0f, 0x84, 0x14, 0x00, 0x00, 0x00\\n" /* je publish                       */
-    ".byte 0x4d, 0x8b, 0x19\\n"                   /* mov r11, [r9]                    */
-    ".byte 0x4c, 0x89, 0x1a\\n"                   /* mov [rdx], r11                   */
-    ".byte 0x49, 0x83, 0xc1, 0x08\\n"             /* add r9, 0x8                      */
-    ".byte 0x48, 0x83, 0xc2, 0x08\\n"             /* add rdx, 0x8                     */
-    ".byte 0x48, 0x83, 0xe9, 0x08\\n"             /* sub rcx, 0x8                     */
-    ".byte 0xeb, 0xe3\\n"                         /* jmp copy_second_loop             */
-    /* publish: */
-    ".byte 0x4c, 0x89, 0x17\\n"                   /* mov [rdi], r10                   */
-    /* beach: */
-    ".byte 0x49, 0x8b, 0x47, 0x68\\n"             /* mov rax, [r15 + 0x68]            */
-    ".byte 0x04, 0x7f\\n"                         /* add al, 0x7f                     */
-    ".byte 0x9e\\n"                               /* sahf                             */
-    ".byte 0x4d, 0x8b, 0x5f, 0x60\\n"             /* mov r11, [r15 + 0x60]            */
-    ".byte 0x4d, 0x8b, 0x57, 0x58\\n"             /* mov r10, [r15 + 0x58]            */
-    ".byte 0x4d, 0x8b, 0x4f, 0x50\\n"             /* mov r9, [r15 + 0x50]             */
-    ".byte 0x4d, 0x8b, 0x47, 0x48\\n"             /* mov r8, [r15 + 0x48]             */
-    ".byte 0x49, 0x8b, 0x7f, 0x40\\n"             /* mov rdi, [r15 + 0x40]            */
-    ".byte 0x49, 0x8b, 0x77, 0x38\\n"             /* mov rsi, [r15 + 0x38]            */
-    ".byte 0x49, 0x8b, 0x57, 0x30\\n"             /* mov rdx, [r15 + 0x30]            */
-    ".byte 0x49, 0x8b, 0x4f, 0x28\\n"             /* mov rcx, [r15 + 0x28]            */
-    ".byte 0xc3\\n"                               /* ret                              */
-  );
-}
+const guint8 itrace_write_impl_code[] = {
+  0x49, 0x89, 0x4f, 0x28,                         /* mov [r15 + 0x28], rcx            */
+  0x49, 0x89, 0x57, 0x30,                         /* mov [r15 + 0x30], rdx            */
+  0x49, 0x89, 0x77, 0x38,                         /* mov [r15 + 0x38], rsi            */
+  0x49, 0x89, 0x7f, 0x40,                         /* mov [r15 + 0x40], rdi            */
+  0x4d, 0x89, 0x47, 0x48,                         /* mov [r15 + 0x48], r8             */
+  0x4d, 0x89, 0x4f, 0x50,                         /* mov [r15 + 0x50], r9             */
+  0x4d, 0x89, 0x57, 0x58,                         /* mov [r15 + 0x58], r10            */
+  0x4d, 0x89, 0x5f, 0x60,                         /* mov [r15 + 0x60], r11            */
+  0x9f,                                           /* lahf                             */
+  0x0f, 0x90, 0xc0,                               /* seto al                          */
+  0x49, 0x89, 0x47, 0x68,                         /* mov [r15 + 0x68], rax            */
+  0x49, 0x8b, 0x3f,                               /* mov rdi, [r15]                   */
+  0x49, 0x8b, 0x4f, 0x08,                         /* mov rcx, [r15 + 0x8]             */
+  0x48, 0x8b, 0x37,                               /* mov rsi, [rdi]                   */
+  0x4c, 0x8b, 0x47, 0x28,                         /* mov r8, [rdi + 0x28]             */
+  0x4c, 0x8b, 0x4f, 0x40,                         /* mov r9, [rdi + 0x40]             */
+  0x4c, 0x8d, 0x14, 0x0e,                         /* lea r10, [rsi + rcx]             */
+  0x83, 0x7f, 0x38, 0x00,                         /* cmp dword [rdi + 0x38], 0x0      */
+  0x0f, 0x85, 0x19, 0x00, 0x00, 0x00,             /* jne drop_oldest                  */
+  0x4c, 0x89, 0xd0,                               /* mov rax, r10                     */
+  0x4c, 0x29, 0xc8,                               /* sub rax, r9                      */
+  0x4c, 0x39, 0xc0,                               /* cmp rax, r8                      */
+  0x0f, 0x86, 0x4b, 0x00, 0x00, 0x00,             /* jbe copy                         */
+  0x48, 0x83, 0x47, 0x10, 0x01,                   /* add [rdi + 0x10], 0x1            */
+  0xe9, 0xa9, 0x00, 0x00, 0x00,                   /* jmp beach                        */
+  /* drop_oldest: */
+  0x48, 0x8b, 0x47, 0x08,                         /* mov rax, [rdi + 0x8]             */
+  0x4c, 0x39, 0xc8,                               /* cmp rax, r9                      */
+  0x4c, 0x0f, 0x47, 0xc8,                         /* cmova r9, rax                    */
+  /* make_room: */
+  0x4c, 0x89, 0xd0,                               /* mov rax, r10                     */
+  0x4c, 0x29, 0xc8,                               /* sub rax, r9                      */
+  0x4c, 0x39, 0xc0,                               /* cmp rax, r8                      */
+  0x0f, 0x86, 0x23, 0x00, 0x00, 0x00,             /* jbe room_made                    */
+  0x4c, 0x89, 0xc8,                               /* mov rax, r9                      */
+  0x31, 0xd2,                                     /* xor edx, edx                     */
+  0x49, 0xf7, 0xf0,                               /* div r8                           */
+  0x48, 0x8b, 0x84, 0x17, 0x80, 0x00,             /* mov rax, [rdi + rdx + 0x80]      */
+  0x00, 0x00,
+  0x48, 0xc1, 0xe8, 0x30,                         /* shr rax, 0x30                    */
+  0x25, 0xf8, 0xff, 0x00, 0x00,                   /* and eax, 0xfff8                  */
+  0x49, 0x01, 0xc1,                               /* add r9, rax                      */
+  0x48, 0x83, 0x47, 0x10, 0x01,                   /* add [rdi + 0x10], 0x1            */
+  0xeb, 0xce,                                     /* jmp make_room                    */
+  /* room_made: */
+  0x4c, 0x89, 0x4f, 0x08,                         /* mov [rdi + 0x8], r9              */
+  /* copy: */
+  0x48, 0x89, 0xf0,                               /* mov rax, rsi                     */
+  0x31, 0xd2,                                     /* xor edx, edx                     */
+  0x49, 0xf7, 0xf0,                               /* div r8                           */
+  0x4d, 0x8d, 0x4f, 0x70,                         /* lea r9, [r15 + 0x70]             */
+  0x4c, 0x89, 0xc0,                               /* mov rax, r8                      */
+  0x48, 0x29, 0xd0,                               /* sub rax, rdx                     */
+  0x48, 0x39, 0xc1,                               /* cmp rcx, rax                     */
+  0x48, 0x0f, 0x42, 0xc1,                         /* cmovb rax, rcx                   */
+  0x48, 0x8d, 0x94, 0x17, 0x80, 0x00,             /* lea rdx, [rdi + rdx + 0x80]      */
+  0x00, 0x00,
+  0x48, 0x29, 0xc1,                               /* sub rcx, rax                     */
+  /* copy_first: */
+  0x48, 0x85, 0xc0,                               /* test rax, rax                    */
+  0x0f, 0x84, 0x14, 0x00, 0x00, 0x00,             /* je copy_second                   */
+  0x4d, 0x8b, 0x19,                               /* mov r11, [r9]                    */
+  0x4c, 0x89, 0x1a,                               /* mov [rdx], r11                   */
+  0x49, 0x83, 0xc1, 0x08,                         /* add r9, 0x8                      */
+  0x48, 0x83, 0xc2, 0x08,                         /* add rdx, 0x8                     */
+  0x48, 0x83, 0xe8, 0x08,                         /* sub rax, 0x8                     */
+  0xeb, 0xe3,                                     /* jmp copy_first                   */
+  /* copy_second: */
+  0x48, 0x8d, 0x97, 0x80, 0x00, 0x00,             /* lea rdx, [rdi + 0x80]            */
+  0x00,
+  /* copy_second_loop: */
+  0x48, 0x85, 0xc9,                               /* test rcx, rcx                    */
+  0x0f, 0x84, 0x14, 0x00, 0x00, 0x00,             /* je publish                       */
+  0x4d, 0x8b, 0x19,                               /* mov r11, [r9]                    */
+  0x4c, 0x89, 0x1a,                               /* mov [rdx], r11                   */
+  0x49, 0x83, 0xc1, 0x08,                         /* add r9, 0x8                      */
+  0x48, 0x83, 0xc2, 0x08,                         /* add rdx, 0x8                     */
+  0x48, 0x83, 0xe9, 0x08,                         /* sub rcx, 0x8                     */
+  0xeb, 0xe3,                                     /* jmp copy_second_loop             */
+  /* publish: */
+  0x4c, 0x89, 0x17,                               /* mov [rdi], r10                   */
+  /* beach: */
+  0x49, 0x8b, 0x47, 0x68,                         /* mov rax, [r15 + 0x68]            */
+  0x04, 0x7f,                                     /* add al, 0x7f                     */
+  0x9e,                                           /* sahf                             */
+  0x4d, 0x8b, 0x5f, 0x60,                         /* mov r11, [r15 + 0x60]            */
+  0x4d, 0x8b, 0x57, 0x58,                         /* mov r10, [r15 + 0x58]            */
+  0x4d, 0x8b, 0x4f, 0x50,                         /* mov r9, [r15 + 0x50]             */
+  0x4d, 0x8b, 0x47, 0x48,                         /* mov r8, [r15 + 0x48]             */
+  0x49, 0x8b, 0x7f, 0x40,                         /* mov rdi, [r15 + 0x40]            */
+  0x49, 0x8b, 0x77, 0x38,                         /* mov rsi, [r15 + 0x38]            */
+  0x49, 0x8b, 0x57, 0x30,                         /* mov rdx, [r15 + 0x30]            */
+  0x49, 0x8b, 0x4f, 0x28,                         /* mov rcx, [r15 + 0x28]            */
+  0xc3,                                           /* ret                              */
+};
+const guint32 itrace_write_impl_size = sizeof (itrace_write_impl_code);
 
 #elif defined (HAVE_ARM64)
 
@@ -1962,97 +1952,90 @@ put_register_writes (GumStalkerIterator * iterator,
   }
 }
 
-static void __attribute__ ((used))
-contain_write_impl (void)
-{
-  __asm__ volatile (
-    ".globl itrace_write_impl\\n"
-    ".globl _itrace_write_impl\\n"
-    "itrace_write_impl:\\n"
-    "_itrace_write_impl:\\n"
-    ".int 0xa9028780\\n"                          /* stp x0, x1, [x28, 0x28]     */
-    ".int 0xa9038f82\\n"                          /* stp x2, x3, [x28, 0x38]     */
-    ".int 0xa9049784\\n"                          /* stp x4, x5, [x28, 0x48]     */
-    ".int 0xa9059f86\\n"                          /* stp x6, x7, [x28, 0x58]     */
-    ".int 0xd53b4207\\n"                          /* mrs x7, nzcv                */
-    ".int 0xf9003787\\n"                          /* str x7, [x28, 0x68]         */
-    ".int 0xf9400380\\n"                          /* ldr x0, [x28]               */
-    ".int 0xf9400781\\n"                          /* ldr x1, [x28, 0x8]          */
-    ".int 0xf9400002\\n"                          /* ldr x2, [x0]                */
-    ".int 0xf9401403\\n"                          /* ldr x3, [x0, 0x28]          */
-    ".int 0x91010004\\n"                          /* add x4, x0, 0x40            */
-    ".int 0xc8dffc84\\n"                          /* ldar x4, [x4]               */
-    ".int 0xb9403805\\n"                          /* ldr w5, [x0, 0x38]          */
-    ".int 0x8b010047\\n"                          /* add x7, x2, x1              */
-    ".int 0x35000105\\n"                          /* cbnz w5, drop_oldest        */
-    ".int 0xcb0400e5\\n"                          /* sub x5, x7, x4              */
-    ".int 0xeb0300bf\\n"                          /* cmp x5, x3                  */
-    ".int 0x54000369\\n"                          /* b.ls copy                   */
-    ".int 0xf9400805\\n"                          /* ldr x5, [x0, 0x10]          */
-    ".int 0x910004a5\\n"                          /* add x5, x5, 0x1             */
-    ".int 0xf9000805\\n"                          /* str x5, [x0, 0x10]          */
-    ".int 0x1400002c\\n"                          /* b beach                     */
-    /* drop_oldest: */
-    ".int 0xf9400405\\n"                          /* ldr x5, [x0, 0x8]           */
-    ".int 0xeb0400bf\\n"                          /* cmp x5, x4                  */
-    ".int 0x9a8480a4\\n"                          /* csel x4, x5, x4, hi         */
-    ".int 0xd280001b\\n"                          /* mov x27, 0x0                */
-    /* make_room: */
-    ".int 0xcb0400e5\\n"                          /* sub x5, x7, x4              */
-    ".int 0xeb0300bf\\n"                          /* cmp x5, x3                  */
-    ".int 0x54000149\\n"                          /* b.ls room_made              */
-    ".int 0x9ac30885\\n"                          /* udiv x5, x4, x3             */
-    ".int 0x9b0390a5\\n"                          /* msub x5, x5, x3, x4         */
-    ".int 0x8b050005\\n"                          /* add x5, x0, x5              */
-    ".int 0xf94040a5\\n"                          /* ldr x5, [x5, 0x80]          */
-    ".int 0xd370fca5\\n"                          /* lsr x5, x5, 48              */
-    ".int 0x927d30a5\\n"                          /* and x5, x5, 0xfff8          */
-    ".int 0x8b050084\\n"                          /* add x4, x4, x5              */
-    ".int 0x9100077b\\n"                          /* add x27, x27, 0x1           */
-    ".int 0x17fffff5\\n"                          /* b make_room                 */
-    /* room_made: */
-    ".int 0xb40000db\\n"                          /* cbz x27, copy               */
-    ".int 0xf9400805\\n"                          /* ldr x5, [x0, 0x10]          */
-    ".int 0x8b1b00a5\\n"                          /* add x5, x5, x27             */
-    ".int 0xf9000805\\n"                          /* str x5, [x0, 0x10]          */
-    ".int 0xf9000404\\n"                          /* str x4, [x0, 0x8]           */
-    ".int 0xd5033bbf\\n"                          /* dmb ish                     */
-    /* copy: */
-    ".int 0x9ac30845\\n"                          /* udiv x5, x2, x3             */
-    ".int 0x9b0388a5\\n"                          /* msub x5, x5, x3, x2         */
-    ".int 0x9101c384\\n"                          /* add x4, x28, 0x70           */
-    ".int 0xcb050066\\n"                          /* sub x6, x3, x5              */
-    ".int 0xeb06003f\\n"                          /* cmp x1, x6                  */
-    ".int 0x9a869026\\n"                          /* csel x6, x1, x6, ls         */
-    ".int 0x8b050005\\n"                          /* add x5, x0, x5              */
-    ".int 0x910200a5\\n"                          /* add x5, x5, 0x80            */
-    /* copy_first: */
-    ".int 0xb40000c6\\n"                          /* cbz x6, copy_second         */
-    ".int 0xf840849b\\n"                          /* ldr x27, [x4], 0x8          */
-    ".int 0xf80084bb\\n"                          /* str x27, [x5], 0x8          */
-    ".int 0xd10020c6\\n"                          /* sub x6, x6, 0x8             */
-    ".int 0xd1002021\\n"                          /* sub x1, x1, 0x8             */
-    ".int 0x17fffffb\\n"                          /* b copy_first                */
-    /* copy_second: */
-    ".int 0x91020005\\n"                          /* add x5, x0, 0x80            */
-    /* copy_second_loop: */
-    ".int 0xb40000a1\\n"                          /* cbz x1, publish             */
-    ".int 0xf840849b\\n"                          /* ldr x27, [x4], 0x8          */
-    ".int 0xf80084bb\\n"                          /* str x27, [x5], 0x8          */
-    ".int 0xd1002021\\n"                          /* sub x1, x1, 0x8             */
-    ".int 0x17fffffc\\n"                          /* b copy_second_loop          */
-    /* publish: */
-    ".int 0xc89ffc07\\n"                          /* stlr x7, [x0]               */
-    /* beach: */
-    ".int 0xf9403787\\n"                          /* ldr x7, [x28, 0x68]         */
-    ".int 0xd51b4207\\n"                          /* msr nzcv, x7                */
-    ".int 0xa9459f86\\n"                          /* ldp x6, x7, [x28, 0x58]     */
-    ".int 0xa9449784\\n"                          /* ldp x4, x5, [x28, 0x48]     */
-    ".int 0xa9438f82\\n"                          /* ldp x2, x3, [x28, 0x38]     */
-    ".int 0xa9428780\\n"                          /* ldp x0, x1, [x28, 0x28]     */
-    ".int 0xd65f03c0\\n"                          /* ret                         */
-  );
-}
+const guint32 itrace_write_impl_code[] = {
+  0xa9028780,                                     /* stp x0, x1, [x28, 0x28]     */
+  0xa9038f82,                                     /* stp x2, x3, [x28, 0x38]     */
+  0xa9049784,                                     /* stp x4, x5, [x28, 0x48]     */
+  0xa9059f86,                                     /* stp x6, x7, [x28, 0x58]     */
+  0xd53b4207,                                     /* mrs x7, nzcv                */
+  0xf9003787,                                     /* str x7, [x28, 0x68]         */
+  0xf9400380,                                     /* ldr x0, [x28]               */
+  0xf9400781,                                     /* ldr x1, [x28, 0x8]          */
+  0xf9400002,                                     /* ldr x2, [x0]                */
+  0xf9401403,                                     /* ldr x3, [x0, 0x28]          */
+  0x91010004,                                     /* add x4, x0, 0x40            */
+  0xc8dffc84,                                     /* ldar x4, [x4]               */
+  0xb9403805,                                     /* ldr w5, [x0, 0x38]          */
+  0x8b010047,                                     /* add x7, x2, x1              */
+  0x35000105,                                     /* cbnz w5, drop_oldest        */
+  0xcb0400e5,                                     /* sub x5, x7, x4              */
+  0xeb0300bf,                                     /* cmp x5, x3                  */
+  0x54000369,                                     /* b.ls copy                   */
+  0xf9400805,                                     /* ldr x5, [x0, 0x10]          */
+  0x910004a5,                                     /* add x5, x5, 0x1             */
+  0xf9000805,                                     /* str x5, [x0, 0x10]          */
+  0x1400002c,                                     /* b beach                     */
+  /* drop_oldest: */
+  0xf9400405,                                     /* ldr x5, [x0, 0x8]           */
+  0xeb0400bf,                                     /* cmp x5, x4                  */
+  0x9a8480a4,                                     /* csel x4, x5, x4, hi         */
+  0xd280001b,                                     /* mov x27, 0x0                */
+  /* make_room: */
+  0xcb0400e5,                                     /* sub x5, x7, x4              */
+  0xeb0300bf,                                     /* cmp x5, x3                  */
+  0x54000149,                                     /* b.ls room_made              */
+  0x9ac30885,                                     /* udiv x5, x4, x3             */
+  0x9b0390a5,                                     /* msub x5, x5, x3, x4         */
+  0x8b050005,                                     /* add x5, x0, x5              */
+  0xf94040a5,                                     /* ldr x5, [x5, 0x80]          */
+  0xd370fca5,                                     /* lsr x5, x5, 48              */
+  0x927d30a5,                                     /* and x5, x5, 0xfff8          */
+  0x8b050084,                                     /* add x4, x4, x5              */
+  0x9100077b,                                     /* add x27, x27, 0x1           */
+  0x17fffff5,                                     /* b make_room                 */
+  /* room_made: */
+  0xb40000db,                                     /* cbz x27, copy               */
+  0xf9400805,                                     /* ldr x5, [x0, 0x10]          */
+  0x8b1b00a5,                                     /* add x5, x5, x27             */
+  0xf9000805,                                     /* str x5, [x0, 0x10]          */
+  0xf9000404,                                     /* str x4, [x0, 0x8]           */
+  0xd5033bbf,                                     /* dmb ish                     */
+  /* copy: */
+  0x9ac30845,                                     /* udiv x5, x2, x3             */
+  0x9b0388a5,                                     /* msub x5, x5, x3, x2         */
+  0x9101c384,                                     /* add x4, x28, 0x70           */
+  0xcb050066,                                     /* sub x6, x3, x5              */
+  0xeb06003f,                                     /* cmp x1, x6                  */
+  0x9a869026,                                     /* csel x6, x1, x6, ls         */
+  0x8b050005,                                     /* add x5, x0, x5              */
+  0x910200a5,                                     /* add x5, x5, 0x80            */
+  /* copy_first: */
+  0xb40000c6,                                     /* cbz x6, copy_second         */
+  0xf840849b,                                     /* ldr x27, [x4], 0x8          */
+  0xf80084bb,                                     /* str x27, [x5], 0x8          */
+  0xd10020c6,                                     /* sub x6, x6, 0x8             */
+  0xd1002021,                                     /* sub x1, x1, 0x8             */
+  0x17fffffb,                                     /* b copy_first                */
+  /* copy_second: */
+  0x91020005,                                     /* add x5, x0, 0x80            */
+  /* copy_second_loop: */
+  0xb40000a1,                                     /* cbz x1, publish             */
+  0xf840849b,                                     /* ldr x27, [x4], 0x8          */
+  0xf80084bb,                                     /* str x27, [x5], 0x8          */
+  0xd1002021,                                     /* sub x1, x1, 0x8             */
+  0x17fffffc,                                     /* b copy_second_loop          */
+  /* publish: */
+  0xc89ffc07,                                     /* stlr x7, [x0]               */
+  /* beach: */
+  0xf9403787,                                     /* ldr x7, [x28, 0x68]         */
+  0xd51b4207,                                     /* msr nzcv, x7                */
+  0xa9459f86,                                     /* ldp x6, x7, [x28, 0x58]     */
+  0xa9449784,                                     /* ldp x4, x5, [x28, 0x48]     */
+  0xa9438f82,                                     /* ldp x2, x3, [x28, 0x38]     */
+  0xa9428780,                                     /* ldp x0, x1, [x28, 0x28]     */
+  0xd65f03c0,                                     /* ret                         */
+};
+const guint32 itrace_write_impl_size = sizeof (itrace_write_impl_code);
 
 static void
 emit_log_buf_store (GumArm64Writer * cw,

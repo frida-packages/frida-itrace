@@ -839,10 +839,23 @@ function _getBackend(): CModule {
     const onEnd = new NativeCallback(handle => {
         endHandlers.get(handle.toString())?.();
     }, "void", ["pointer"]);
-    return new CModule(backend.code, {
+    const cm = new CModule(backend.code, {
         on_end: onEnd,
         munmap: Module.getGlobalExportByName("munmap"),
     });
+    installWriteImpl(cm);
+    return cm;
+}
+
+function installWriteImpl(cm: CModule) {
+    const size = cm.itrace_write_impl_size.readU32();
+    const code = cm.itrace_write_impl_code.readByteArray(size)!;
+    const impl = Memory.alloc(Process.pageSize);
+    Memory.patchCode(impl, size, p => {
+        p.writeByteArray(code);
+    });
+    cm.itrace_write_impl.writePointer(impl.sign());
+    Object.defineProperty(cm, "$writeImpl", { value: impl });
 }
 
 interface BackendApi {

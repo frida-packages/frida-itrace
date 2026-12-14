@@ -5,8 +5,7 @@ export const code = `#line 2 "reader.ts"
 #if defined (HAVE_I386)
 # define memory_barrier() __asm__ volatile ("mfence")
 #elif defined (HAVE_ARM64)
-/* dmb ish — full barrier, inner shareable domain */
-# define memory_barrier() __asm__ volatile (".int 0xd5033bbf")
+# define memory_barrier() __asm__ volatile ("dmb ish")
 #else
 # error "Unsupported architecture"
 #endif
