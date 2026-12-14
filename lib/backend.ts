@@ -336,14 +336,18 @@ static guint8 * begin_event (ITraceSession * session, guint32 type, gsize payloa
 static void end_event (ITraceSession * session);
 static void emit_event (ITraceSession * session, guint32 type, const guint8 * payload, gsize payload_size);
 static void write_reg_spec (guint8 ** p, const gchar * name, guint8 reg_size);
+#if defined (HAVE_ARM64)
 static void format_reg_name (gchar * name, gchar prefix, guint index);
+#endif
 static void flush_waiting_events (ITraceRegion * region);
 static gboolean write_event (ITraceBuffer * buffer, const guint8 * event, gsize size);
 static void write_record (ITraceBuffer * buffer, const guint8 * record, gsize size);
 static void discard_oldest_records (ITraceBuffer * buffer, guint64 head, guint64 new_tail);
 static void copy_into_ring (guint8 * ring, guint64 capacity, guint64 position, const guint8 * data, gsize size);
 
+#if defined (HAVE_ARM64)
 static void panic (ITraceSession * session, const char * format, ...);
+#endif
 
 ITraceRegion *
 itrace_region_new (ITraceBuffer * buffer,
@@ -650,7 +654,7 @@ transform (GumStalkerIterator * iterator,
   GArray * writes = g_array_new (FALSE, FALSE, sizeof (ITraceBlockWrite));
   GArray * probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
 
-  cs_insn * insn;
+  const cs_insn * insn;
   while (gum_stalker_iterator_next (iterator, &insn))
   {
     num_instructions++;
@@ -1445,6 +1449,8 @@ branch_target (const cs_insn * insn)
 #endif
 }
 
+#if defined (HAVE_ARM64)
+
 static void
 panic (ITraceSession * session,
        const char * format,
@@ -1459,6 +1465,8 @@ panic (ITraceSession * session,
 
   g_free (message);
 }
+
+#endif
 
 #if defined (HAVE_I386)
 
@@ -1641,7 +1649,7 @@ put_register_writes (GumStalkerIterator * iterator,
   }
 }
 
-static void
+static void __attribute__ ((used))
 contain_write_impl (void)
 {
   __asm__ volatile (
@@ -1833,6 +1841,8 @@ register_to_full_size_register (arm64_reg reg)
     case ARM64_REG_XZR:
     case ARM64_REG_WZR:
       return reg;
+    default:
+      break;
   }
 
   if (reg >= ARM64_REG_X0 && reg <= ARM64_REG_X28)
@@ -1952,7 +1962,7 @@ put_register_writes (GumStalkerIterator * iterator,
   }
 }
 
-static void
+static void __attribute__ ((used))
 contain_write_impl (void)
 {
   __asm__ volatile (
@@ -2134,6 +2144,8 @@ write_reg_spec (guint8 ** p,
   *(*p)++ = reg_size;
 }
 
+#if defined (HAVE_ARM64)
+
 static void
 format_reg_name (gchar * name,
                  gchar prefix,
@@ -2152,6 +2164,8 @@ format_reg_name (gchar * name,
     name[3] = '\\0';
   }
 }
+
+#endif
 
 static void
 flush_waiting_events (ITraceRegion * region)
