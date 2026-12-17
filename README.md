@@ -405,8 +405,10 @@ A reader steps over a record of a kind it does not know by its size.
 
 #### block (kind=0)
 
-Written at the end of each executed basic block. The 48-bit value is the
-low 48 bits of the block's virtual address:
+Written at the end of each executed basic block. A syscall instruction ends
+its block, whose record is written as the syscall is about to execute, so a
+syscall that never returns, such as one ending the process, is still traced.
+The 48-bit value is the low 48 bits of the block's virtual address:
 
 ```
 uint64_t header                 (record_size << 48 | (block_address & 0xffffffffffff))
@@ -422,10 +424,11 @@ it to step over a record of a block it has not been told about yet, which
 happens to the records written while the block's compile event waits for
 room.
 
-What a syscall returns is written right after it: x0, x1 and NZCV on arm64,
-and rax and rdx on x86_64, whose flags are never written, since the CPU context
-has no slot for them. A session recording only syscalls' registers also writes
-what a syscall takes, at the syscall's own offset, and nothing else.
+What a syscall returns is written at the start of the block after it, at offset
+0: x0, x1 and NZCV on arm64, and rax and rdx on x86_64, whose flags are never
+written, since the CPU context has no slot for them. A session recording only
+syscalls' registers also writes what a syscall takes, at the syscall's own
+offset, and nothing else.
 
 Sample and patch records are written as the instruction is about to
 execute, so they come before the record of the block it belongs to.

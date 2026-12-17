@@ -292,9 +292,11 @@ gpointer itrace_write_impl;
 
 static GumStalkerRestoreResult judge_cached_block (ITraceSession * session, const GumStalkerCachedBlock * block,
     const GumStalkerCachedBlock * requested_block);
+static guint initial_log_buf_offset (gboolean records_all_registers);
 static gboolean is_in_scope (ITraceSession * session, GumAddress address);
 static void on_first_block_hit (GumCpuContext * cpu_context, gpointer user_data);
 static void on_end_instruction_hit (GumCpuContext * cpu_context, gpointer user_data);
+static void put_return_address (GumStalkerIterator * iterator, ITraceWriter * cw, GArray * writes);
 static void collect_probes (ITraceSession * session, GumAddress address, gboolean at_syscall, GArray * probes);
 static ITraceInstructionFate put_patches (GumStalkerIterator * iterator, ITraceSession * session, GArray * probes,
     guint32 block_offset, guint * log_buf_offset, GArray * writes);
@@ -317,6 +319,10 @@ static void put_stack_pointer (GumStalkerIterator * iterator, ITraceWriter * cw,
 static void collect_registers_written (csh capstone, const cs_insn * insn, cs_regs regs, uint8_t * num_regs);
 static void add_syscall_results (cs_regs regs, uint8_t * num_regs);
 static gboolean contains_register (const cs_regs regs, uint8_t num_regs, guint16 reg);
+static guint code_offset (ITraceWriter * cw);
+static void announce_block (ITraceSession * session, GumAddress compiled_block_address, GumAddress block_address,
+    guint32 block_size, gboolean contains_syscall, guint32 record_size, GArray * writes, GumAddress compiled_address,
+    guint32 compiled_size, guint16 terminator);
 static void save_block_summary (GumStalkerIterator * iterator, guint32 block_size, guint32 record_size, guint32 compiled_size,
     guint16 terminator, gboolean in_scope, gboolean contains_syscall, GArray * writes);
 static void remember_block (ITraceSession * session, GumAddress start, GumAddress end, gboolean contains_syscall);
@@ -663,16 +669,14 @@ transform (GumStalkerIterator * iterator,
   csh capstone = gum_stalker_iterator_get_capstone (iterator);
 
   guint num_instructions = 0;
+  GumAddress compiled_block_address = 0;
   GumAddress block_address = 0;
+  guint block_code_start = 0;
   gboolean in_scope = TRUE;
   gboolean contains_syscall = FALSE;
   gboolean cacheable = TRUE;
   gboolean records_all_registers = session->registers == ITRACE_REGISTERS_ALL;
-#if defined (HAVE_I386)
-  guint log_buf_offset = 8;
-#else
-  guint log_buf_offset = records_all_registers ? 16 : 8;
-#endif
+  guint log_buf_offset = initial_log_buf_offset (records_all_registers);
 
   GArray * writes = g_array_new (FALSE, FALSE, sizeof (ITraceBlockWrite));
   GArray * probes = g_array_new (FALSE, FALSE, sizeof (ITraceProbe));
@@ -686,16 +690,9 @@ transform (GumStalkerIterator * iterator,
 
     if (is_first_in_block)
     {
+      compiled_block_address = insn->address;
       block_address = insn->address;
       in_scope = is_in_scope (session, block_address);
-
-#if defined (HAVE_ARM64)
-      if (records_all_registers)
-      {
-        ITraceBlockWrite lr_write = { 0, 33 };
-        g_array_append_val (writes, lr_write);
-      }
-#endif
     }
 
     if (is_first_in_block && session->state == ITRACE_STATE_CREATED)
@@ -716,6 +713,9 @@ transform (GumStalkerIterator * iterator,
       continue;
     }
 
+    if (is_first_in_block && records_all_registers)
+      put_return_address (iterator, cw, writes);
+
     gboolean insn_is_syscall = is_syscall (insn);
     contains_syscall |= insn_is_syscall;
 
@@ -728,7 +728,7 @@ transform (GumStalkerIterator * iterator,
 
     gboolean is_kept_syscall = fate == ITRACE_INSTRUCTION_KEPT && insn_is_syscall;
     gboolean is_last_in_block = (fate == ITRACE_INSTRUCTION_KEPT && ends_block (capstone, insn)) ||
-        fate == ITRACE_INSTRUCTION_REDIRECTED;
+        fate == ITRACE_INSTRUCTION_REDIRECTED || is_kept_syscall;
 
     if (is_kept_syscall && !records_all_registers)
       put_syscall_inputs (iterator, cw, session, insn->address - block_address, &log_buf_offset, writes);
@@ -790,11 +790,6 @@ transform (GumStalkerIterator * iterator,
 #else
     arm64_reg session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
 
-    if (is_first_in_block && records_all_registers)
-    {
-      gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_LR, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + 8);
-    }
-
     if (is_last_in_block)
     {
       gboolean spill_base = session_reg != SESSION_BASE_REG;
@@ -840,6 +835,27 @@ transform (GumStalkerIterator * iterator,
 
     gum_stalker_iterator_keep (iterator);
 
+    if (is_kept_syscall)
+    {
+      GumAddress syscall_end = insn->address + insn->size;
+      guint code_end = code_offset (cw);
+
+      announce_block (session, compiled_block_address, block_address, syscall_end - block_address, TRUE, log_buf_offset, writes,
+          cw->pc - (code_end - block_code_start), code_end - block_code_start, ITRACE_TERMINATOR_OTHER);
+      cacheable = FALSE;
+
+      block_address = syscall_end;
+      block_code_start = code_end;
+      contains_syscall = FALSE;
+      log_buf_offset = initial_log_buf_offset (records_all_registers);
+      g_array_set_size (writes, 0);
+
+      if (records_all_registers)
+        put_return_address (iterator, cw, writes);
+      put_register_writes (iterator, cw, session, regs_written, num_regs_written, 0, &log_buf_offset, writes);
+      continue;
+    }
+
     if (is_last_in_block)
       continue;
 
@@ -849,11 +865,7 @@ transform (GumStalkerIterator * iterator,
 
   guint32 block_size = (insn->address + insn->size) - block_address;
   guint16 terminator = classify_terminator (capstone, insn);
-#if defined (HAVE_I386)
-  guint32 compiled_code_size = gum_x86_writer_offset (cw);
-#else
-  guint32 compiled_code_size = gum_arm64_writer_offset (cw);
-#endif
+  guint32 compiled_code_size = code_offset (cw) - block_code_start;
   GumAddress compiled_address = cw->pc - compiled_code_size;
 
   if (cacheable)
@@ -866,11 +878,10 @@ transform (GumStalkerIterator * iterator,
     gum_stalker_iterator_mark_uncacheable (iterator);
   }
 
-  if (in_scope)
+  if (in_scope && block_size != 0)
   {
-    remember_block (session, block_address, block_address + block_size, contains_syscall);
-    emit_compile_event (session, block_address, block_size, log_buf_offset, (const ITraceBlockWrite *) writes->data,
-        (guint16) writes->len, compiled_address, compiled_code_size, terminator);
+    announce_block (session, compiled_block_address, block_address, block_size, contains_syscall, log_buf_offset, writes,
+        compiled_address, compiled_code_size, terminator);
   }
 
   g_array_free (probes, TRUE);
@@ -930,6 +941,16 @@ judge_cached_block (ITraceSession * session,
     return GUM_STALKER_RESTORE_REJECTED;
 
   return GUM_STALKER_RESTORE_ACCEPTED;
+}
+
+static guint
+initial_log_buf_offset (gboolean records_all_registers)
+{
+#if defined (HAVE_I386)
+  return 8;
+#else
+  return records_all_registers ? 16 : 8;
+#endif
 }
 
 static gboolean
@@ -1047,6 +1068,20 @@ on_end_instruction_hit (GumCpuContext * cpu_context,
   emit_event (session, ITRACE_EVENT_END, NULL, 0);
 
   on_end (session);
+}
+
+static void
+put_return_address (GumStalkerIterator * iterator,
+                    ITraceWriter * cw,
+                    GArray * writes)
+{
+#if defined (HAVE_ARM64)
+  arm64_reg session_reg = gum_stalker_iterator_get_user_data_reg (iterator);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_LR, session_reg, G_STRUCT_OFFSET (ITraceSession, log_buf) + 8);
+
+  ITraceBlockWrite lr_write = { 0, 33 };
+  g_array_append_val (writes, lr_write);
+#endif
 }
 
 static void
@@ -1410,6 +1445,33 @@ contains_register (const cs_regs regs,
   }
 
   return FALSE;
+}
+
+static guint
+code_offset (ITraceWriter * cw)
+{
+#if defined (HAVE_I386)
+  return gum_x86_writer_offset (cw);
+#else
+  return gum_arm64_writer_offset (cw);
+#endif
+}
+
+static void
+announce_block (ITraceSession * session,
+                GumAddress compiled_block_address,
+                GumAddress block_address,
+                guint32 block_size,
+                gboolean contains_syscall,
+                guint32 record_size,
+                GArray * writes,
+                GumAddress compiled_address,
+                guint32 compiled_size,
+                guint16 terminator)
+{
+  remember_block (session, compiled_block_address, block_address + block_size, contains_syscall);
+  emit_compile_event (session, block_address, block_size, record_size, (const ITraceBlockWrite *) writes->data,
+      (guint16) writes->len, compiled_address, compiled_size, terminator);
 }
 
 static void
