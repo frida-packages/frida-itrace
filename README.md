@@ -347,6 +347,10 @@ writer's memory, with those that follow it, until a later event finds room;
 every event of the run: compile events take some 200 bytes per block, and
 starting an app compiles some hundred thousand blocks.
 
+`bytesWritten` is how many bytes of records the writer has put in the ring
+since the buffer was created, whether they were kept or not, so a buffer
+whose session has yet to see its thread run reads 0.
+
 ### Region layout
 
 ```

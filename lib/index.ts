@@ -5,6 +5,7 @@ import EventEmitter from "events";
 import type { TypedEmitter } from "tiny-typed-emitter";
 
 const BUFFER_HEADER_SIZE = 128;
+const BUFFER_OFFSET_TAIL = 0;
 const BUFFER_OFFSET_LOST = 16;
 const BUFFER_OFFSET_EVENTS_WAITING = 32;
 const BUFFER_OFFSET_CAPACITY = 40;
@@ -515,6 +516,10 @@ export class TraceBuffer {
 
     get overrun(): OverrunPolicy {
         return OVERRUN_POLICIES[this.regionBase.add(BUFFER_OFFSET_OVERRUN).readU32()];
+    }
+
+    get bytesWritten(): number {
+        return this.regionBase.add(BUFFER_OFFSET_TAIL).readU64().toNumber();
     }
 
     constructor(
