@@ -316,8 +316,15 @@ const buffer = TraceBuffer.create({
   so the ring always holds the newest ones. That is what to read after the
   target has crashed, and it allows a flight recorder with no reader at
   all: read the buffer once, after the fact.
+- `wait` drops nothing: the traced thread spins until the reader has made
+  room, so the trace is complete and the thread runs no faster than it is
+  read. It takes a reader outside the traced thread's reach, in another
+  process or at least on a thread that needs no lock the traced one may
+  hold. A writer that has spun some seconds over one record gives up for
+  good: the buffer turns `drop-newest`, which `overrun` then says, and
+  `lost` counts what follows.
 
-Either way, `lost` counts the records that the writer dropped or discarded.
+`lost` counts the records that the writer dropped or discarded.
 A reader that copies records the writer is discarding at the same time
 notices, and leaves them out; with `drop-oldest`, a reader that cannot keep
 up with the writer gets fewer records, never damaged ones, and each record
@@ -350,7 +357,7 @@ offset 24:   uint64  event_tail      (event write position, owned by the writer)
 offset 32:   uint64  events_waiting  (events waiting for room)
 offset 40:   uint64  capacity        (of the record ring, a multiple of 8)
 offset 48:   uint64  event_capacity  (of the event ring, a multiple of 8)
-offset 56:   uint32  overrun         (0 = drop-newest, 1 = drop-oldest)
+offset 56:   uint32  overrun         (0 = drop-newest, 1 = drop-oldest, 2 = wait)
 offset 60:   uint32  reserved
 offset 64:   uint64  head            (oldest record kept, claimed by either side)
 offset 72:   uint64  event_head      (event read position, owned by the reader)

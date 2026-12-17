@@ -43,14 +43,29 @@ _itrace_buffer_write:
   mov r8, [rdi + 0x28]                 # capacity
   mov r9, [rdi + 0x40]                 # head
   lea r10, [rsi + rcx]                 # new tail
-  cmp dword ptr [rdi + 0x38], 0
-  jne .Ldrop_oldest
+  cmp dword ptr [rdi + 0x38], 1
+  je .Ldrop_oldest
+  ja .Lwait
   mov rax, r10
   sub rax, r9
   cmp rax, r8
   jbe .Lcopy
+.Llose:
   add qword ptr [rdi + 0x10], 1        # lost++
   jmp .Lbeach
+
+.Lwait:
+  mov r11, 0x800000000                 # patience
+.Lwait_for_room:
+  mov rax, r10
+  sub rax, r9
+  cmp rax, r8
+  jbe .Lcopy
+  mov r9, [rdi + 0x40]                 # head
+  sub r11, 1
+  jnz .Lwait_for_room
+  mov dword ptr [rdi + 0x38], 0        # overrun = drop-newest
+  jmp .Llose
 
 .Ldrop_oldest:
   mov rcx, r9                          # claimed from

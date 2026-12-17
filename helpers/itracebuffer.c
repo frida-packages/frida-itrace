@@ -3,6 +3,7 @@
 
 #define ITRACE_RECORD_SIZE_SHIFT 48
 #define ITRACE_RECORD_SIZE_MASK 0xfff8
+#define ITRACE_WAIT_PATIENCE 0x800000000
 
 typedef struct _ITraceBuffer ITraceBuffer;
 typedef enum _ITraceOverrun ITraceOverrun;
@@ -11,6 +12,7 @@ enum _ITraceOverrun
 {
   ITRACE_OVERRUN_DROP_NEWEST,
   ITRACE_OVERRUN_DROP_OLDEST,
+  ITRACE_OVERRUN_WAIT,
 };
 
 struct _ITraceBuffer
@@ -38,7 +40,7 @@ itrace_buffer_write (ITraceBuffer * self,
                      size_t size)
 {
   const uint64_t tail = atomic_load_explicit (&self->tail, memory_order_relaxed);
-  const uint64_t head = atomic_load_explicit (&self->head, memory_order_acquire);
+  uint64_t head = atomic_load_explicit (&self->head, memory_order_acquire);
   const uint64_t capacity = self->capacity;
   const uint64_t new_tail = tail + size;
 
@@ -78,6 +80,24 @@ itrace_buffer_write (ITraceBuffer * self,
       {
         self->lost += num_discarded;
         atomic_thread_fence (memory_order_seq_cst);
+      }
+
+      break;
+    }
+    case ITRACE_OVERRUN_WAIT:
+    {
+      uint64_t patience = ITRACE_WAIT_PATIENCE;
+
+      while (new_tail - head > capacity)
+      {
+        head = atomic_load_explicit (&self->head, memory_order_acquire);
+
+        if (--patience == 0)
+        {
+          self->overrun = ITRACE_OVERRUN_DROP_NEWEST;
+          self->lost++;
+          return;
+        }
       }
 
       break;

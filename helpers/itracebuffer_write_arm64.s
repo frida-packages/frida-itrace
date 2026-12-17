@@ -37,14 +37,30 @@ _itrace_buffer_write:
   ldar x4, [x4]               ; head
   ldr w5, [x0, 0x38]          ; overrun
   add x7, x2, x1              ; new tail
-  cbnz w5, .Ldrop_oldest
+  cmp w5, 1
+  b.eq .Ldrop_oldest
+  b.hi .Lwait
   sub x5, x7, x4
   cmp x5, x3
   b.ls .Lcopy
+.Llose:
   ldr x5, [x0, 0x10]
   add x5, x5, 1
   str x5, [x0, 0x10]          ; lost++
   b .Lbeach
+
+.Lwait:
+  mov x6, 0x800000000         ; patience
+.Lwait_for_room:
+  sub x5, x7, x4
+  cmp x5, x3
+  b.ls .Lcopy
+  add x4, x0, 0x40
+  ldar x4, [x4]               ; head
+  subs x6, x6, 1
+  b.ne .Lwait_for_room
+  str wzr, [x0, 0x38]         ; overrun = drop-newest
+  b .Llose
 
 .Ldrop_oldest:
   mov x6, x4                  ; claimed from

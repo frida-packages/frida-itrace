@@ -13,7 +13,7 @@ const BUFFER_OFFSET_OVERRUN = 56;
 
 const MIN_CAPACITY = 64 * 1024;
 
-const OVERRUN_POLICIES: OverrunPolicy[] = ["drop-newest", "drop-oldest"];
+const OVERRUN_POLICIES: OverrunPolicy[] = ["drop-newest", "drop-oldest", "wait"];
 
 const PROT_READ = 1;
 const PROT_WRITE = 2;
@@ -630,13 +630,14 @@ export interface TraceBufferConfig {
 
     /**
      * What gives way when a record does not fit: the record being written
-     * (`drop-newest`, the default), or as many of the oldest unread records as
-     * it takes (`drop-oldest`).
+     * (`drop-newest`, the default), as many of the oldest unread records as it
+     * takes (`drop-oldest`), or the traced thread, which waits for the reader
+     * to make room (`wait`).
      */
     overrun?: OverrunPolicy;
 }
 
-export type OverrunPolicy = "drop-newest" | "drop-oldest";
+export type OverrunPolicy = "drop-newest" | "drop-oldest" | "wait";
 
 export class TraceBufferReader {
     #chunk: NativePointer;
