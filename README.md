@@ -268,6 +268,10 @@ This version needs a Frida with Stalker's code cache, whose Gum provides
 `gum_stalker_iterator_mark_uncacheable()`, has `Stalker.cacheDir`, and takes
 `cache` in `Stalker.follow()`'s options.
 
+Version 10 needs Frida 17.32.0 or later, whose CModule compiles `__atomic`
+builtins on arm64 and x86_64. Its buffers cannot be shared with an earlier
+version's reader or writer.
+
 Version 8 needs Frida 17.31.0 or later, whose Gum provides
 `gum_memory_read_into()`, `gum_stalker_iterator_put_chaining_jump()` and
 `gum_stalker_iterator_release_user_data_reg()`, takes `exclude` in
@@ -313,10 +317,20 @@ const buffer = TraceBuffer.create({
   target has crashed, and it allows a flight recorder with no reader at
   all: read the buffer once, after the fact.
 
-Either way, `lost` counts the records that never reach a reader. A reader
-that copies records the writer is discarding at the same time notices,
-and leaves them out; with `drop-oldest`, a reader that cannot keep up with
-the writer gets fewer records, never damaged ones.
+Either way, `lost` counts the records that the writer dropped or discarded.
+A reader that copies records the writer is discarding at the same time
+notices, and leaves them out; with `drop-oldest`, a reader that cannot keep
+up with the writer gets fewer records, never damaged ones, and each record
+is either delivered or counted, never both.
+
+A reader that loses that race once has nothing to gain from the oldest
+records, since the writer is overwriting them as fast as it can copy. It
+therefore skips ahead, to where the ring's tail was when it last read, which
+the writer will not reach for as long as it takes to fill the ring, and says
+so with a gap event in the stream. The records it skips never reach a reader
+and are not in `lost`: the gap event says how many bytes they took. A reader
+that reads only after the writer has stopped, as a flight recorder does,
+never races and never skips.
 
 Events are never discarded, since a lost compile event would leave every
 later record of its block undecodable. They have a ring of their own, which
@@ -330,7 +344,7 @@ starting an app compiles some hundred thousand blocks.
 
 ```
 offset 0:    uint64  tail            (record write position, owned by the writer)
-offset 8:    uint64  oldest          (oldest record kept, owned by the writer)
+offset 8:    uint64  reserved
 offset 16:   uint64  lost            (records dropped or discarded)
 offset 24:   uint64  event_tail      (event write position, owned by the writer)
 offset 32:   uint64  events_waiting  (events waiting for room)
@@ -338,7 +352,7 @@ offset 40:   uint64  capacity        (of the record ring, a multiple of 8)
 offset 48:   uint64  event_capacity  (of the event ring, a multiple of 8)
 offset 56:   uint32  overrun         (0 = drop-newest, 1 = drop-oldest)
 offset 60:   uint32  reserved
-offset 64:   uint64  head            (record read position, owned by the reader)
+offset 64:   uint64  head            (oldest record kept, claimed by either side)
 offset 72:   uint64  event_head      (event read position, owned by the reader)
 offset 80:   uint64  reserved[6]
 offset 128:  uint8   records[capacity]
@@ -347,15 +361,18 @@ offset 128:  uint8   records[capacity]
 
 Positions count bytes from the start and never wrap; an item at position
 `p` is found at offset `p % capacity` of its ring, and may continue at the
-start of the ring. Each field has a single owner, so neither side needs
-more than loads and stores.
+start of the ring. Every field but `head` has a single owner, which needs
+no more than loads and stores.
 
-Unread records lie between `max(head, oldest)` and `tail`. With
-`drop-oldest`, the writer moves `oldest` past whole records before it
-overwrites them. A reader copies the records, then checks `oldest` again
-and drops those it has passed; after storing the new `head`, it checks
-once more, so that records the writer discarded while `head` was being
-moved are not delivered as well as counted in `lost`.
+Unread records lie between `head` and `tail`. Both sides move `head` past
+whole records with a compare-and-swap, which is how each record is claimed
+once: by the reader, which delivers it, or by the writer, which discards it
+under `drop-oldest` and counts it in `lost`. The writer claims records before
+it overwrites them, and a reader copies records, then reads `head` again and
+drops those the writer has claimed meanwhile; if its claim fails, the writer
+claimed more, and it drops those too. A reader that skips ahead claims the
+records up to the position it skips to, which is a record boundary since the
+ring's tail always is one.
 
 Each item in the event ring is the event preceded by a `uint64` holding
 the record ring's `tail` when it was written. The event belongs before the
@@ -447,6 +464,7 @@ Event types:
 | sample  | 5 | Sample described        |
 | patch   | 6 | Patch described         |
 | scope   | 7 | Scope of the trace      |
+| gap     | 8 | Records skipped by the reader |
 
 #### compile (type=1)
 
@@ -568,6 +586,15 @@ uint32_t num_ranges
 range[num_ranges]:              (sorted by base, disjoint)
     uint64_t base
     uint64_t size
+```
+
+#### gap (type=8)
+
+Never in the event ring: the reader puts it in the stream where it skipped
+ahead, so the records before it and those after it are not consecutive.
+
+```
+uint64_t skipped                (bytes of records skipped)
 ```
 
 ## Out-of-process reading

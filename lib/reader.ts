@@ -10,32 +10,41 @@ export const code = `#line 2 "reader.ts"
 # error "Unsupported architecture"
 #endif
 
+#define ITRACE_EVENT_GAP 8
+
 #define ITRACE_EVENT_POSITION_SIZE 8
 #define ITRACE_EVENT_HEADER_SIZE 16
 #define ITRACE_EVENT_SIZE(payload_size) (ITRACE_EVENT_HEADER_SIZE + (((payload_size) + 7) & ~(gsize) 7))
+#define ITRACE_GAP_EVENT_SIZE ITRACE_EVENT_SIZE (8)
 
 #define ITRACE_RECORD_SIZE_SHIFT 48
 #define ITRACE_RECORD_SIZE_MASK 0xfff8
 
 typedef struct _ITraceBuffer ITraceBuffer;
+typedef struct _ITraceReader ITraceReader;
 typedef struct _ITraceReading ITraceReading;
 typedef struct _ITraceMerge ITraceMerge;
 
 struct _ITraceBuffer
 {
   guint64 tail;
-  guint64 oldest;
+  guint64 reserved0;
   guint64 lost;
   guint64 event_tail;
   guint64 events_waiting;
   guint64 capacity;
   guint64 event_capacity;
   guint32 overrun;
-  guint32 reserved0;
+  guint32 reserved1;
   guint64 head;
   guint64 event_head;
   guint64 reserved[6];
   guint8 data[];
+};
+
+struct _ITraceReader
+{
+  guint64 previous_tail;
 };
 
 struct _ITraceReading
@@ -58,6 +67,9 @@ struct _ITraceMerge
 
 static guint64 find_end_of_complete_records (const ITraceReading * reading, guint64 start, guint64 limit);
 static void merge_into_chunk (const ITraceReading * reading, guint64 record_start, guint64 record_end, ITraceMerge * merge);
+static guint64 skip_ahead (ITraceBuffer * buffer, guint64 resume);
+static gsize write_gap_event (guint8 * dst, guint64 skipped);
+static gboolean claim_records (ITraceBuffer * buffer, guint64 * head, guint64 end);
 static gsize record_size_at (const ITraceReading * reading, guint64 position);
 static guint64 load (const guint64 * location);
 static void store (guint64 * location, guint64 value);
@@ -68,15 +80,16 @@ gsize
 itrace_buffer_read (ITraceBuffer * buffer,
                     guint8 * chunk,
                     gsize chunk_size,
-                    guint8 * records)
+                    guint8 * records,
+                    ITraceReader * reader)
 {
   ITraceReading reading;
   reading.buffer = buffer;
   reading.chunk = chunk;
-  reading.chunk_size = chunk_size;
+  reading.chunk_size = chunk_size - ITRACE_GAP_EVENT_SIZE;
   reading.records = records;
 
-  guint64 head = MAX (load (&buffer->head), load (&buffer->oldest));
+  guint64 head = load (&buffer->head);
   reading.records_position = head;
   reading.event_head = buffer->event_head;
   reading.event_tail = load (&buffer->event_tail);
@@ -87,20 +100,30 @@ itrace_buffer_read (ITraceBuffer * buffer,
   memory_barrier ();
 
   guint64 copied_end = head + records_size;
-  guint64 start = MIN (MAX (head, load (&buffer->oldest)), copied_end);
+  guint64 start = MIN (load (&buffer->head), copied_end);
   guint64 end = find_end_of_complete_records (&reading, start, copied_end);
 
   ITraceMerge merge;
   merge_into_chunk (&reading, start, end, &merge);
 
-  store (&buffer->head, merge.record_end);
-  memory_barrier ();
-
-  guint64 oldest = load (&buffer->oldest);
-  if (oldest > start)
-    merge_into_chunk (&reading, MIN (oldest, merge.record_end), merge.record_end, &merge);
+  gboolean overtaken = start != head;
+  guint64 claimed = start;
+  while (claimed < merge.record_end && !claim_records (buffer, &claimed, merge.record_end))
+  {
+    overtaken = TRUE;
+    merge_into_chunk (&reading, MIN (claimed, merge.record_end), merge.record_end, &merge);
+  }
 
   store (&buffer->event_head, merge.event_end);
+
+  if (overtaken)
+  {
+    guint64 skipped = skip_ahead (buffer, reader->previous_tail);
+    if (skipped != 0)
+      merge.size += write_gap_event (chunk + merge.size, skipped);
+  }
+
+  reader->previous_tail = tail;
 
   return merge.size;
 }
@@ -164,6 +187,46 @@ merge_into_chunk (const ITraceReading * reading,
   merge->size = size;
   merge->record_end = record;
   merge->event_end = event;
+}
+
+static guint64
+skip_ahead (ITraceBuffer * buffer,
+            guint64 resume)
+{
+  guint64 head = load (&buffer->head);
+
+  while (head < resume)
+  {
+    guint64 skipped_from = head;
+    if (claim_records (buffer, &head, resume))
+      return resume - skipped_from;
+  }
+
+  return 0;
+}
+
+static gsize
+write_gap_event (guint8 * dst,
+                 guint64 skipped)
+{
+  guint64 sentinel = 0;
+  guint32 type = ITRACE_EVENT_GAP;
+  guint32 payload_size = sizeof (skipped);
+
+  memcpy (dst, &sentinel, 8);
+  memcpy (dst + 8, &type, 4);
+  memcpy (dst + 12, &payload_size, 4);
+  memcpy (dst + ITRACE_EVENT_HEADER_SIZE, &skipped, 8);
+
+  return ITRACE_GAP_EVENT_SIZE;
+}
+
+static gboolean
+claim_records (ITraceBuffer * buffer,
+               guint64 * head,
+               guint64 end)
+{
+  return __atomic_compare_exchange_n (&buffer->head, head, end, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 static gsize

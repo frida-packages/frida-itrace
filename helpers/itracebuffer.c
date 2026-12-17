@@ -16,14 +16,14 @@ enum _ITraceOverrun
 struct _ITraceBuffer
 {
   _Atomic uint64_t tail;
-  _Atomic uint64_t oldest;
+  uint64_t reserved0;
   uint64_t lost;
   uint64_t event_tail;
   uint64_t events_waiting;
   uint64_t capacity;
   uint64_t event_capacity;
   uint32_t overrun;
-  uint32_t reserved0;
+  uint32_t reserved1;
   _Atomic uint64_t head;
   uint64_t event_head;
   uint64_t reserved[6];
@@ -42,32 +42,45 @@ itrace_buffer_write (ITraceBuffer * self,
   const uint64_t capacity = self->capacity;
   const uint64_t new_tail = tail + size;
 
-  if (self->overrun == ITRACE_OVERRUN_DROP_NEWEST)
+  switch (self->overrun)
   {
-    if (new_tail - head > capacity)
+    case ITRACE_OVERRUN_DROP_NEWEST:
     {
-      self->lost++;
-      return;
-    }
-  }
-  else
-  {
-    uint64_t oldest = atomic_load_explicit (&self->oldest, memory_order_relaxed);
-    uint64_t base = (oldest > head) ? oldest : head;
-    uint64_t num_discarded = 0;
+      if (new_tail - head > capacity)
+      {
+        self->lost++;
+        return;
+      }
 
-    while (new_tail - base > capacity)
-    {
-      uint64_t header = *(const uint64_t *) (self->data + base % capacity);
-      base += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
-      num_discarded++;
+      break;
     }
-
-    if (num_discarded != 0)
+    case ITRACE_OVERRUN_DROP_OLDEST:
     {
-      self->lost += num_discarded;
-      atomic_store_explicit (&self->oldest, base, memory_order_relaxed);
-      atomic_thread_fence (memory_order_seq_cst);
+      uint64_t claimed = head;
+      uint64_t end;
+      uint64_t num_discarded;
+
+      do
+      {
+        end = claimed;
+        num_discarded = 0;
+
+        while (new_tail - end > capacity)
+        {
+          uint64_t header = *(const uint64_t *) (self->data + end % capacity);
+          end += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
+          num_discarded++;
+        }
+      }
+      while (num_discarded != 0 && !atomic_compare_exchange_weak (&self->head, &claimed, end));
+
+      if (num_discarded != 0)
+      {
+        self->lost += num_discarded;
+        atomic_thread_fence (memory_order_seq_cst);
+      }
+
+      break;
     }
   }
 

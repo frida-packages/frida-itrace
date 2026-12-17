@@ -642,6 +642,7 @@ export class TraceBufferReader {
     #chunk: NativePointer;
     #records: NativePointer;
     #chunkSize: number;
+    #state = Memory.alloc(8);
 
     #emptyBuffer = new ArrayBuffer(0);
 
@@ -673,7 +674,7 @@ export class TraceBufferReader {
     }
 
     read(): ArrayBuffer {
-        const n = getReadImpl()(this.buffer.regionBase, this.#chunk, this.#chunkSize, this.#records) as number;
+        const n = getReadImpl()(this.buffer.regionBase, this.#chunk, this.#chunkSize, this.#records, this.#state) as number;
         if (n === 0) {
             return this.#emptyBuffer;
         }
@@ -930,9 +931,9 @@ function _getBackendApi(): BackendApi {
     } as BackendApi;
 }
 
-function _getReadImpl(): NativeFunction<number | UInt64, [NativePointerValue, NativePointerValue, number, NativePointerValue]> {
+function _getReadImpl(): NativeFunction<number | UInt64, [NativePointerValue, NativePointerValue, number, NativePointerValue, NativePointerValue]> {
     const cm = new CModule(reader.code);
-    const read = new NativeFunction(cm.itrace_buffer_read, "size_t", ["pointer", "pointer", "size_t", "pointer"], nativeOpts);
+    const read = new NativeFunction(cm.itrace_buffer_read, "size_t", ["pointer", "pointer", "size_t", "pointer", "pointer"], nativeOpts);
     Object.defineProperty(read, "$cm", { value: cm });
     return read;
 }

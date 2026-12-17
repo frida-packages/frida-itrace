@@ -15,7 +15,6 @@
 ;
 ; Buffer offsets:
 ;   tail:     0x00
-;   oldest:   0x08
 ;   lost:     0x10
 ;   capacity: 0x28
 ;   overrun:  0x38
@@ -48,9 +47,7 @@ _itrace_buffer_write:
   b .Lbeach
 
 .Ldrop_oldest:
-  ldr x5, [x0, 0x08]          ; oldest
-  cmp x5, x4
-  csel x4, x5, x4, hi         ; base = max (oldest, head)
+  mov x6, x4                  ; claimed from
   mov x27, 0                  ; discarded
 .Lmake_room:
   sub x5, x7, x4
@@ -65,13 +62,25 @@ _itrace_buffer_write:
   add x4, x4, x5
   add x27, x27, 1
   b .Lmake_room
+.Lclaim_lost:
+  clrex
+  mov x4, x1                  ; the reader moved head first
+  sub x1, x7, x2              ; size
+  b .Ldrop_oldest
 .Lroom_made:
   cbz x27, .Lcopy
+  add x5, x0, 0x40
+.Lclaim:
+  ldaxr x1, [x5]
+  cmp x1, x6
+  b.ne .Lclaim_lost
+  stlxr w1, x4, [x5]          ; head = end of the discarded records
+  cbnz w1, .Lclaim
+  dmb ish
   ldr x5, [x0, 0x10]
   add x5, x5, x27
   str x5, [x0, 0x10]          ; lost += discarded
-  str x4, [x0, 0x08]          ; oldest = base
-  dmb ish
+  sub x1, x7, x2              ; size
 
 .Lcopy:
   udiv x5, x2, x3

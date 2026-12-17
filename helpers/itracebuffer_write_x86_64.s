@@ -17,7 +17,6 @@
 #
 # Buffer offsets:
 #   tail:     0x00
-#   oldest:   0x08
 #   lost:     0x10
 #   capacity: 0x28
 #   overrun:  0x38
@@ -54,9 +53,8 @@ _itrace_buffer_write:
   jmp .Lbeach
 
 .Ldrop_oldest:
-  mov rax, [rdi + 0x08]                # oldest
-  cmp rax, r9
-  cmova r9, rax                        # base = max (oldest, head)
+  mov rcx, r9                          # claimed from
+  xor r11d, r11d                       # discarded
 .Lmake_room:
   mov rax, r10
   sub rax, r9
@@ -69,10 +67,21 @@ _itrace_buffer_write:
   shr rax, 48
   and eax, 0xfff8                      # its size
   add r9, rax
-  add qword ptr [rdi + 0x10], 1        # lost++
+  add r11, 1
   jmp .Lmake_room
+.Lclaim_lost:
+  mov r9, rax                          # the reader moved head first
+  jmp .Ldrop_oldest
 .Lroom_made:
-  mov [rdi + 0x08], r9                 # oldest = base
+  test r11, r11
+  jz .Lsize
+  mov rax, rcx
+  lock cmpxchg [rdi + 0x40], r9        # head = end of the discarded records
+  jne .Lclaim_lost
+  add [rdi + 0x10], r11                # lost += discarded
+.Lsize:
+  mov rcx, r10
+  sub rcx, rsi                         # size
 
 .Lcopy:
   mov rax, rsi

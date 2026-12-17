@@ -67,9 +67,9 @@ Key patterns:
   defined after A. The further down a function is, the lower level it
   is. Entry points (e.g. `init`, `transform`) come first; leaf helpers
   come last.
-- **CModule uses TinyCC** by default. TCC does not support GCC
-  builtins like `__sync_synchronize` or `__atomic_*`. Use inline
-  assembly or raw instruction encodings for barriers and atomics.
+- **CModule uses CFabric** on arm64 and x86_64 since Frida 17.32.0,
+  which compiles `__atomic_*` builtins; use them for atomics. Its inline
+  assembler covers few instructions, so keep barriers as they are.
 - **Minimal comments**: don't add header-style comments that label
   obvious sections (e.g. `/* Header */`, `/* Payload */`). Prefer
   well-named variables and clear structure. Only comment when the

@@ -117,14 +117,14 @@ enum _ITraceOverrun
 struct _ITraceBuffer
 {
   guint64 tail;
-  guint64 oldest;
+  guint64 reserved0;
   guint64 lost;
   guint64 event_tail;
   guint64 events_waiting;
   guint64 capacity;
   guint64 event_capacity;
   guint32 overrun;
-  guint32 reserved0;
+  guint32 reserved1;
   guint64 head;
   guint64 event_head;
   guint64 reserved[6];
@@ -361,6 +361,7 @@ static void flush_waiting_events (ITraceRegion * region);
 static gboolean write_event (ITraceBuffer * buffer, const guint8 * event, gsize size);
 static void write_record (ITraceBuffer * buffer, const guint8 * record, gsize size);
 static void discard_oldest_records (ITraceBuffer * buffer, guint64 head, guint64 new_tail);
+static gboolean claim_records (ITraceBuffer * buffer, guint64 * head, guint64 end);
 static void copy_into_ring (guint8 * ring, guint64 capacity, guint64 position, const guint8 * data, gsize size);
 
 #if defined (HAVE_ARM64)
@@ -1817,22 +1818,21 @@ const guint8 itrace_write_impl_code[] = {
   0x4c, 0x8b, 0x4f, 0x40,                         /* mov r9, [rdi + 0x40]             */
   0x4c, 0x8d, 0x14, 0x0e,                         /* lea r10, [rsi + rcx]             */
   0x83, 0x7f, 0x38, 0x00,                         /* cmp dword [rdi + 0x38], 0x0      */
-  0x0f, 0x85, 0x19, 0x00, 0x00, 0x00,             /* jne drop_oldest                  */
+  0x75, 0x15,                                     /* jne drop_oldest                  */
   0x4c, 0x89, 0xd0,                               /* mov rax, r10                     */
   0x4c, 0x29, 0xc8,                               /* sub rax, r9                      */
   0x4c, 0x39, 0xc0,                               /* cmp rax, r8                      */
-  0x0f, 0x86, 0x4b, 0x00, 0x00, 0x00,             /* jbe copy                         */
+  0x76, 0x5c,                                     /* jbe copy                         */
   0x48, 0x83, 0x47, 0x10, 0x01,                   /* add [rdi + 0x10], 0x1            */
-  0xe9, 0xa9, 0x00, 0x00, 0x00,                   /* jmp beach                        */
+  0xe9, 0xb2, 0x00, 0x00, 0x00,                   /* jmp beach                        */
   /* drop_oldest: */
-  0x48, 0x8b, 0x47, 0x08,                         /* mov rax, [rdi + 0x8]             */
-  0x4c, 0x39, 0xc8,                               /* cmp rax, r9                      */
-  0x4c, 0x0f, 0x47, 0xc8,                         /* cmova r9, rax                    */
+  0x4c, 0x89, 0xc9,                               /* mov rcx, r9                      */
+  0x45, 0x31, 0xdb,                               /* xor r11d, r11d                   */
   /* make_room: */
   0x4c, 0x89, 0xd0,                               /* mov rax, r10                     */
   0x4c, 0x29, 0xc8,                               /* sub rax, r9                      */
   0x4c, 0x39, 0xc0,                               /* cmp rax, r8                      */
-  0x0f, 0x86, 0x23, 0x00, 0x00, 0x00,             /* jbe room_made                    */
+  0x76, 0x27,                                     /* jbe room_made                    */
   0x4c, 0x89, 0xc8,                               /* mov rax, r9                      */
   0x31, 0xd2,                                     /* xor edx, edx                     */
   0x49, 0xf7, 0xf0,                               /* div r8                           */
@@ -1841,10 +1841,21 @@ const guint8 itrace_write_impl_code[] = {
   0x48, 0xc1, 0xe8, 0x30,                         /* shr rax, 0x30                    */
   0x25, 0xf8, 0xff, 0x00, 0x00,                   /* and eax, 0xfff8                  */
   0x49, 0x01, 0xc1,                               /* add r9, rax                      */
-  0x48, 0x83, 0x47, 0x10, 0x01,                   /* add [rdi + 0x10], 0x1            */
-  0xeb, 0xce,                                     /* jmp make_room                    */
+  0x49, 0x83, 0xc3, 0x01,                         /* add r11, 0x1                     */
+  0xeb, 0xd3,                                     /* jmp make_room                    */
+  /* claim_lost: */
+  0x49, 0x89, 0xc1,                               /* mov r9, rax                      */
+  0xeb, 0xc8,                                     /* jmp drop_oldest                  */
   /* room_made: */
-  0x4c, 0x89, 0x4f, 0x08,                         /* mov [rdi + 0x8], r9              */
+  0x4d, 0x85, 0xdb,                               /* test r11, r11                    */
+  0x74, 0x0f,                                     /* je size                          */
+  0x48, 0x89, 0xc8,                               /* mov rax, rcx                     */
+  0xf0, 0x4c, 0x0f, 0xb1, 0x4f, 0x40,             /* lock cmpxchg [rdi + 0x40], r9    */
+  0x75, 0xeb,                                     /* jne claim_lost                   */
+  0x4c, 0x01, 0x5f, 0x10,                         /* add [rdi + 0x10], r11            */
+  /* size: */
+  0x4c, 0x89, 0xd1,                               /* mov rcx, r10                     */
+  0x48, 0x29, 0xf1,                               /* sub rcx, rsi                     */
   /* copy: */
   0x48, 0x89, 0xf0,                               /* mov rax, rsi                     */
   0x31, 0xd2,                                     /* xor edx, edx                     */
@@ -1859,25 +1870,25 @@ const guint8 itrace_write_impl_code[] = {
   0x48, 0x29, 0xc1,                               /* sub rcx, rax                     */
   /* copy_first: */
   0x48, 0x85, 0xc0,                               /* test rax, rax                    */
-  0x0f, 0x84, 0x14, 0x00, 0x00, 0x00,             /* je copy_second                   */
+  0x74, 0x14,                                     /* je copy_second                   */
   0x4d, 0x8b, 0x19,                               /* mov r11, [r9]                    */
   0x4c, 0x89, 0x1a,                               /* mov [rdx], r11                   */
   0x49, 0x83, 0xc1, 0x08,                         /* add r9, 0x8                      */
   0x48, 0x83, 0xc2, 0x08,                         /* add rdx, 0x8                     */
   0x48, 0x83, 0xe8, 0x08,                         /* sub rax, 0x8                     */
-  0xeb, 0xe3,                                     /* jmp copy_first                   */
+  0xeb, 0xe7,                                     /* jmp copy_first                   */
   /* copy_second: */
   0x48, 0x8d, 0x97, 0x80, 0x00, 0x00,             /* lea rdx, [rdi + 0x80]            */
   0x00,
   /* copy_second_loop: */
   0x48, 0x85, 0xc9,                               /* test rcx, rcx                    */
-  0x0f, 0x84, 0x14, 0x00, 0x00, 0x00,             /* je publish                       */
+  0x74, 0x14,                                     /* je publish                       */
   0x4d, 0x8b, 0x19,                               /* mov r11, [r9]                    */
   0x4c, 0x89, 0x1a,                               /* mov [rdx], r11                   */
   0x49, 0x83, 0xc1, 0x08,                         /* add r9, 0x8                      */
   0x48, 0x83, 0xc2, 0x08,                         /* add rdx, 0x8                     */
   0x48, 0x83, 0xe9, 0x08,                         /* sub rcx, 0x8                     */
-  0xeb, 0xe3,                                     /* jmp copy_second_loop             */
+  0xeb, 0xe7,                                     /* jmp copy_second_loop             */
   /* publish: */
   0x4c, 0x89, 0x17,                               /* mov [rdi], r10                   */
   /* beach: */
@@ -2122,20 +2133,18 @@ const guint32 itrace_write_impl_code[] = {
   0x35000105,                                     /* cbnz w5, drop_oldest        */
   0xcb0400e5,                                     /* sub x5, x7, x4              */
   0xeb0300bf,                                     /* cmp x5, x3                  */
-  0x54000369,                                     /* b.ls copy                   */
+  0x54000469,                                     /* b.ls copy                   */
   0xf9400805,                                     /* ldr x5, [x0, 0x10]          */
   0x910004a5,                                     /* add x5, x5, 0x1             */
   0xf9000805,                                     /* str x5, [x0, 0x10]          */
-  0x1400002c,                                     /* b beach                     */
+  0x14000034,                                     /* b beach                     */
   /* drop_oldest: */
-  0xf9400405,                                     /* ldr x5, [x0, 0x8]           */
-  0xeb0400bf,                                     /* cmp x5, x4                  */
-  0x9a8480a4,                                     /* csel x4, x5, x4, hi         */
+  0xaa0403e6,                                     /* mov x6, x4                  */
   0xd280001b,                                     /* mov x27, 0x0                */
   /* make_room: */
   0xcb0400e5,                                     /* sub x5, x7, x4              */
   0xeb0300bf,                                     /* cmp x5, x3                  */
-  0x54000149,                                     /* b.ls room_made              */
+  0x540001c9,                                     /* b.ls room_made              */
   0x9ac30885,                                     /* udiv x5, x4, x3             */
   0x9b0390a5,                                     /* msub x5, x5, x3, x4         */
   0x8b050005,                                     /* add x5, x0, x5              */
@@ -2145,13 +2154,25 @@ const guint32 itrace_write_impl_code[] = {
   0x8b050084,                                     /* add x4, x4, x5              */
   0x9100077b,                                     /* add x27, x27, 0x1           */
   0x17fffff5,                                     /* b make_room                 */
+  /* claim_lost: */
+  0xd5033f5f,                                     /* clrex                       */
+  0xaa0103e4,                                     /* mov x4, x1                  */
+  0xcb0200e1,                                     /* sub x1, x7, x2              */
+  0x17ffffef,                                     /* b drop_oldest               */
   /* room_made: */
-  0xb40000db,                                     /* cbz x27, copy               */
+  0xb400019b,                                     /* cbz x27, copy               */
+  0x91010005,                                     /* add x5, x0, 0x40            */
+  /* claim: */
+  0xc85ffca1,                                     /* ldaxr x1, [x5]              */
+  0xeb06003f,                                     /* cmp x1, x6                  */
+  0x54ffff01,                                     /* b.ne claim_lost             */
+  0xc801fca4,                                     /* stlxr w1, x4, [x5]          */
+  0x35ffff81,                                     /* cbnz w1, claim              */
+  0xd5033bbf,                                     /* dmb ish                     */
   0xf9400805,                                     /* ldr x5, [x0, 0x10]          */
   0x8b1b00a5,                                     /* add x5, x5, x27             */
   0xf9000805,                                     /* str x5, [x0, 0x10]          */
-  0xf9000404,                                     /* str x4, [x0, 0x8]           */
-  0xd5033bbf,                                     /* dmb ish                     */
+  0xcb0200e1,                                     /* sub x1, x7, x2              */
   /* copy: */
   0x9ac30845,                                     /* udiv x5, x2, x3             */
   0x9b0388a5,                                     /* msub x5, x5, x3, x2         */
@@ -2359,17 +2380,18 @@ write_record (ITraceBuffer * buffer,
   memory_barrier ();
   guint64 new_tail = tail + size;
 
-  if (buffer->overrun == ITRACE_OVERRUN_DROP_NEWEST)
+  switch (buffer->overrun)
   {
-    if (new_tail - head > buffer->capacity)
-    {
-      buffer->lost++;
-      return;
-    }
-  }
-  else
-  {
-    discard_oldest_records (buffer, head, new_tail);
+    case ITRACE_OVERRUN_DROP_NEWEST:
+      if (new_tail - head > buffer->capacity)
+      {
+        buffer->lost++;
+        return;
+      }
+      break;
+    case ITRACE_OVERRUN_DROP_OLDEST:
+      discard_oldest_records (buffer, head, new_tail);
+      break;
   }
 
   copy_into_ring (buffer->data, buffer->capacity, tail, record, size);
@@ -2383,23 +2405,37 @@ discard_oldest_records (ITraceBuffer * buffer,
                         guint64 head,
                         guint64 new_tail)
 {
-  guint64 oldest = MAX (head, buffer->oldest);
-  guint64 num_discarded = 0;
+  guint64 end;
+  guint64 num_discarded;
 
-  while (new_tail - oldest > buffer->capacity)
+  do
   {
-    guint64 header;
-    memcpy (&header, buffer->data + oldest % buffer->capacity, 8);
-    oldest += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
-    num_discarded++;
-  }
+    end = head;
+    num_discarded = 0;
 
-  if (num_discarded == 0)
-    return;
+    while (new_tail - end > buffer->capacity)
+    {
+      guint64 header;
+      memcpy (&header, buffer->data + end % buffer->capacity, 8);
+      end += (header >> ITRACE_RECORD_SIZE_SHIFT) & ITRACE_RECORD_SIZE_MASK;
+      num_discarded++;
+    }
+
+    if (num_discarded == 0)
+      return;
+  }
+  while (!claim_records (buffer, &head, end));
 
   buffer->lost += num_discarded;
-  *(volatile guint64 *) &buffer->oldest = oldest;
   memory_barrier ();
+}
+
+static gboolean
+claim_records (ITraceBuffer * buffer,
+               guint64 * head,
+               guint64 end)
+{
+  return __atomic_compare_exchange_n (&buffer->head, head, end, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 static void
