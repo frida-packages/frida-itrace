@@ -18,8 +18,13 @@ const OVERRUN_POLICIES: OverrunPolicy[] = ["drop-newest", "drop-oldest", "wait"]
 
 const PROT_READ = 1;
 const PROT_WRITE = 2;
+const MAP_SHARED = 1;
 const MAP_PRIVATE = 2;
 const MAP_FAILED = ptr("0xffffffffffffffff");
+const O_RDWR = 2;
+const O_CLOEXEC = 0x80000;
+const MFD_CLOEXEC = 1;
+const MEMFD_CREATE_SYSCALLS: Partial<Record<Architecture, number>> = { arm64: 279, x64: 319, arm: 385, ia32: 356 };
 
 const KERN_SUCCESS = 0;
 const VM_FLAGS_ANYWHERE = 1;
@@ -49,6 +54,7 @@ const getPosixApi = memoize(_getPosixApi);
 const getDarwinApi = memoize(_getDarwinApi);
 
 const regions = new WeakMap<TraceBuffer, NativePointer>();
+const memoryFds = new WeakMap<TraceBuffer, number>();
 const endHandlers = new Map<string, () => void>();
 
 export type TraceStrategy = TraceThreadStrategy | TraceRangeStrategy;
@@ -511,7 +517,8 @@ export class TraceBuffer {
     get location(): string {
         const pid = Process.id;
         const { regionBase, regionSize } = this;
-        return JSON.stringify({ pid, regionBase, regionSize });
+        const fd = memoryFds.get(this);
+        return JSON.stringify({ pid, regionBase, regionSize, fd });
     }
 
     get overrun(): OverrunPolicy {
@@ -538,49 +545,36 @@ export class TraceBuffer {
         }
         const regionSize = roundUpToPageSize(BUFFER_HEADER_SIZE + capacity + eventCapacity);
 
-        const nativeBuffer = allocateRegion(regionSize);
+        const { base: nativeBuffer, fd } = allocateRegion(regionSize);
         nativeBuffer.add(BUFFER_OFFSET_CAPACITY).writeU64(capacity);
         nativeBuffer.add(BUFFER_OFFSET_EVENT_CAPACITY).writeU64(eventCapacity);
         nativeBuffer.add(BUFFER_OFFSET_OVERRUN).writeU32(OVERRUN_POLICIES.indexOf(overrun));
 
         const api = getBackendApi();
         const region = api.itrace_region_new(nativeBuffer, regionSize);
-        const buffer = new TraceBuffer(nativeBuffer, regionSize, () => api.itrace_region_free(region));
+        const buffer = new TraceBuffer(nativeBuffer, regionSize, () => {
+            api.itrace_region_free(region);
+            if (fd !== null) {
+                getPosixApi().close(fd);
+            }
+        });
         regions.set(buffer, region);
+        if (fd !== null) {
+            memoryFds.set(buffer, fd);
+        }
         return buffer;
     }
 
     static open(location: string): TraceBuffer {
-        if (Process.platform !== "darwin") {
-            throw new Error("shared memory is only supported on Darwin for now");
+        const { pid, regionBase, regionSize, fd } = JSON.parse(location);
+        switch (Process.platform) {
+            case "darwin":
+                return openDarwinRegion(pid, uint64(regionBase), regionSize);
+            case "linux":
+                return openLinuxRegion(pid, fd, regionSize);
+            default:
+                throw new Error("shared memory is only supported on Darwin and Linux");
         }
-
-        const { pid, regionBase, regionSize } = JSON.parse(location);
-
-        const api = getDarwinApi();
-        const self = api.mach_task_self();
-        const task = taskForTarget(pid);
-
-        const targetAddress = Memory.alloc(8 + 4 + 4);
-        const curProtection = targetAddress.add(8);
-        const maxProtection = curProtection.add(4);
-        checkKernResult("mach_vm_remap",
-            api.mach_vm_remap(
-                self,
-                targetAddress,
-                regionSize,
-                0,
-                VM_FLAGS_ANYWHERE,
-                task,
-                uint64(regionBase),
-                0,
-                curProtection,
-                maxProtection,
-                VM_INHERIT_NONE));
-        const localRegionBase = ptr(targetAddress.readU64().toString());
-
-        return new TraceBuffer(localRegionBase, regionSize,
-            deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
     }
 
     /**
@@ -600,6 +594,52 @@ export class TraceBuffer {
         const api = getDarwinApi();
         api.mach_port_deallocate(api.mach_task_self(), task);
     }
+}
+
+function openDarwinRegion(pid: number, regionBase: UInt64, regionSize: number): TraceBuffer {
+    const api = getDarwinApi();
+    const self = api.mach_task_self();
+    const task = taskForTarget(pid);
+
+    const targetAddress = Memory.alloc(8 + 4 + 4);
+    const curProtection = targetAddress.add(8);
+    const maxProtection = curProtection.add(4);
+    checkKernResult("mach_vm_remap",
+        api.mach_vm_remap(
+            self,
+            targetAddress,
+            regionSize,
+            0,
+            VM_FLAGS_ANYWHERE,
+            task,
+            regionBase,
+            0,
+            curProtection,
+            maxProtection,
+            VM_INHERIT_NONE));
+    const localRegionBase = ptr(targetAddress.readU64().toString());
+
+    return new TraceBuffer(localRegionBase, regionSize,
+        deallocateDarwinRegion.bind(null, localRegionBase, regionSize));
+}
+
+function openLinuxRegion(pid: number, fd: number, regionSize: number): TraceBuffer {
+    const api = getPosixApi();
+
+    const path = `/proc/${pid}/fd/${fd}`;
+    const opened = api.open(Memory.allocUtf8String(path), O_RDWR | O_CLOEXEC);
+    if (opened.value === -1) {
+        throw new Error(`unable to open ${path} (errno=${opened.errno})`);
+    }
+
+    const mapped = api.mmap(NULL, regionSize, PROT_READ | PROT_WRITE, MAP_SHARED, opened.value, 0);
+    api.close(opened.value);
+    if (mapped.value.equals(MAP_FAILED)) {
+        throw new Error(`unable to map ${path} (errno=${mapped.errno})`);
+    }
+    const localRegionBase = mapped.value;
+
+    return new TraceBuffer(localRegionBase, regionSize, () => api.munmap(localRegionBase, regionSize));
 }
 
 // task_for_pid is permitted only early in a target's life — while it is held at
@@ -854,14 +894,54 @@ function getRegion(buffer: TraceBuffer): NativePointer {
     return region;
 }
 
-function allocateRegion(size: number): NativePointer {
+interface AllocatedRegion {
+    base: NativePointer;
+    fd: number | null;
+}
+
+function allocateRegion(size: number): AllocatedRegion {
+    return (Process.platform === "linux")
+        ? allocateSharedRegion(size)
+        : { base: allocatePrivateRegion(size), fd: null };
+}
+
+function allocateSharedRegion(size: number): AllocatedRegion {
     const api = getPosixApi();
-    const mapAnonymous = (Process.platform === "darwin") ? 0x1000 : 0x20;
-    const base = api.mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | mapAnonymous, -1, 0);
-    if (base.equals(MAP_FAILED)) {
+
+    const fd = api.syscall(memfdCreateSyscall(), Memory.allocUtf8String("itrace-buffer"), MFD_CLOEXEC).value;
+    if (fd === -1) {
         throw new Error("unable to allocate trace buffer");
     }
-    return base;
+
+    if (api.ftruncate(fd, size).value !== 0) {
+        api.close(fd);
+        throw new Error("unable to allocate trace buffer");
+    }
+
+    const mapped = api.mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped.value.equals(MAP_FAILED)) {
+        api.close(fd);
+        throw new Error("unable to allocate trace buffer");
+    }
+
+    return { base: mapped.value, fd };
+}
+
+function memfdCreateSyscall(): number {
+    const number = MEMFD_CREATE_SYSCALLS[Process.arch];
+    if (number === undefined) {
+        throw new Error(`shared trace buffers are not supported on ${Process.arch}`);
+    }
+    return number;
+}
+
+function allocatePrivateRegion(size: number): NativePointer {
+    const mapAnonymous = (Process.platform === "darwin") ? 0x1000 : 0x20;
+    const mapped = getPosixApi().mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | mapAnonymous, -1, 0);
+    if (mapped.value.equals(MAP_FAILED)) {
+        throw new Error("unable to allocate trace buffer");
+    }
+    return mapped.value;
 }
 
 function _getBackend(): CModule {
@@ -960,12 +1040,26 @@ function roundUpToPageSize(size: number) {
 }
 
 interface PosixApi {
-    mmap(address: NativePointerValue, size: number, protection: number, flags: number, fd: number, offset: number): NativePointer;
+    mmap(address: NativePointerValue, size: number, protection: number, flags: number, fd: number,
+        offset: number): UnixSystemFunctionResult<NativePointer>;
+    munmap(address: NativePointerValue, size: number): number;
+    open(path: NativePointerValue, flags: number): UnixSystemFunctionResult<number>;
+    close(fd: number): number;
+    ftruncate(fd: number, size: number): UnixSystemFunctionResult<number>;
+    syscall(number: number, name: NativePointerValue, flags: number): UnixSystemFunctionResult<number>;
 }
 
 function _getPosixApi(): PosixApi {
+    const SF = SystemFunction;
+    const NF = NativeFunction;
+
     return makeApi<PosixApi>([
-        ["mmap", NativeFunction, "pointer", ["pointer", "size_t", "int", "int", "int", "int64"]],
+        ["mmap", SF, "pointer", ["pointer", "size_t", "int", "int", "int", "long"]],
+        ["munmap", NF, "int", ["pointer", "size_t"]],
+        ["open", SF, "int", ["pointer", "int"]],
+        ["close", NF, "int", ["int"]],
+        ["ftruncate", SF, "int", ["int", "long"]],
+        ["syscall", SF, "int", ["long", "...", "pointer", "uint"]],
     ]);
 }
 

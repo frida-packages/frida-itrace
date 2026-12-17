@@ -614,8 +614,7 @@ uint64_t skipped                (bytes of records skipped)
 ## Out-of-process reading
 
 The buffer can be read from another process using
-`TraceBuffer.open()`, which remaps the buffer's memory via Mach VM
-APIs (Darwin only for now):
+`TraceBuffer.open()`, on Darwin and Linux:
 
 ```js
 const buffer = TraceBuffer.open(location);
@@ -624,3 +623,9 @@ const reader = new TraceBufferReader(buffer);
 
 Where `location` is the string returned by `buffer.location` in the
 target process.
+
+On Darwin the reader remaps the buffer's memory via Mach VM APIs, which
+takes `task_for_pid()` on the target. On Linux, Android included, a buffer
+lives in a memfd that the target keeps open, and the reader maps it through
+`/proc/<pid>/fd/<fd>`, which takes the access to the target that
+ptrace's read mode grants: the same user, or root.
